@@ -229,7 +229,7 @@ describe("a real build", () => {
 
   test("the extracted bundle runs: version, selftest and the stable launcher", () => {
     const extracted = freshDir("extract");
-    tar.extract({ file: resultA.tarballPath, cwd: extracted, sync: true });
+    tar.extractSync({ file: resultA.tarballPath, cwd: extracted });
     const root = join(extracted, "rainforestd-0.1.99");
     const home = freshDir("home");
     const env = { ...process.env, RAINFOREST_HOME: home };
