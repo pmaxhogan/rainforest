@@ -155,11 +155,10 @@ export async function packageDaemon(options = {}) {
         rmSync(join(outDir, stale), { force: true });
       }
     }
-    tar.create(
+    tar.createSync(
       {
         file: tarballPath,
         cwd: staging,
-        sync: true,
         gzip: { level: 9 },
         portable: true,
         mtime: TAR_MTIME,
