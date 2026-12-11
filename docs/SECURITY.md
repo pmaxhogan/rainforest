@@ -240,6 +240,25 @@ nothing attaches or loads: every call, from every client, fails with `throttled`
 `retry_after_s`. A person has to resolve the page in that Chrome. An Amazon throttle page starts a
 10 minute cool-down and returns `throttled`.
 
+One of these pages is handed to the owner rather than only reported: Amazon's "continue shopping"
+check. The guard refuses the redirect to it before it loads, so the owner would otherwise never
+see a page to click. When that redirect (or a landing) is met, and after the cool-down has
+started, the daemon opens that address in a normal tab of the configured profile, the same way
+`show_on_screen` does, and the refusal says so (`details.opened_for_owner`). The limits, in code
+(`humanCheckUrl` in `packages/browser/src/session.ts`, `openHumanCheck` in
+`packages/daemon/src/browser-controller.ts`):
+
+- Only `https://www.amazon.com/checkpoint/...` qualifies: no other host or subdomain, no port, no
+  credentials, and never the sign-in, claim or captcha pages. Anything else, or an address that
+  does not parse, is not opened. The address is checked again where the browser is started.
+- The address comes from Amazon, not from a typed target, so it is passed as a single argument to
+  the browser binary and never through a shell. On Windows that means Chrome must be found as an
+  absolute path that exists (`chrome.executable_path`, or the usual install folders); if it is
+  not, nothing is opened. It is logged by path only.
+- The automation tab never loads the page, and nothing clicks it or reads it. At most one such tab
+  is opened in ten minutes, and the refusal claims a tab only if the browser really was started.
+- The cool-down is not shortened by any of this.
+
 Pacing is per computer, and Amazon counts the account. An account driven from two computers gets
 the sum of both budgets, which is why the per-computer caps are conservative (docs/TOOLS.md).
 

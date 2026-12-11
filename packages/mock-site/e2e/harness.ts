@@ -62,6 +62,11 @@ export interface Harness {
   pacer: Pacer;
   router: ToolRouter;
   provider: SessionProvider & { shown: string[] };
+  /**
+   * The store's check pages the session asked to have opened for the owner. Nothing is
+   * ever opened: the addresses are recorded, and `opens` is what the session is told.
+   */
+  humanChecks: { urls: string[]; opens: boolean };
   /** Run a registry tool through the router (arguments validated like the supervisor does). */
   call(tool: string, args?: Record<string, unknown>): Promise<unknown>;
   /** Like `call`, but returns the structured error a refusal raises. */
@@ -508,7 +513,13 @@ async function tryStart(options: HarnessOptions): Promise<HarnessStart> {
     cleanups.push(() => setSettleScaleForTests(1));
     const pages: SeenPage[] = [];
     const screens: WindowBounds[] = [];
+    const humanChecks: Harness["humanChecks"] = { urls: [], opens: true };
     const session = new BrowserSession({
+      // Never open anything outside the test browser: record, and answer as told.
+      onHumanCheck: (url) => {
+        humanChecks.urls.push(url);
+        return humanChecks.opens;
+      },
       // As the daemon does: open the window at the size of the screen it is on.
       fitScreen: {
         known: () => screens[screens.length - 1] ?? null,
@@ -562,6 +573,7 @@ async function tryStart(options: HarnessOptions): Promise<HarnessStart> {
       pacer,
       router,
       provider,
+      humanChecks,
       call,
       async callError(name, args = {}) {
         try {

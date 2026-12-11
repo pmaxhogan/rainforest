@@ -67,7 +67,10 @@ imports use explicit `.ts` extensions, no build step for tests.
   fails closed.
 - The daemon never places an order, never opens checkout/payment/address/account-settings
   pages, never types credentials and never solves a captcha. A sign-in, captcha or checkpoint
-  page stops the queue, starts a cool-down and returns `needs_human`.
+  page stops the queue, starts a cool-down and returns `needs_human`. The one thing done with such
+  a page: Amazon's "continue shopping" check is opened in a NORMAL tab for the owner
+  (`humanCheckUrl` in `packages/browser/src/session.ts` is the whole allowlist). The automation tab
+  never loads it and nothing clicks it.
 - Every click a write flow makes goes through `guardedClick` (`packages/daemon/src/flows/click-guard.ts`).
   `add_to_cart` never subscribes (Subscribe & Save is refused).
 - Pacing is per device; an account driven from two computers gets the sum, so the default caps are

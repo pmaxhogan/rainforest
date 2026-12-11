@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import {
   BrowserSession,
   EmbeddedBroker,
   ExternalBroker,
   Pacer,
   emptyPacingState,
+  humanCheckUrl,
   portInUse,
   sanitizeBounds,
   type Broker,
@@ -83,6 +84,51 @@ export interface ControllerDeps {
   paths: AppPaths;
   log: Logger;
   sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  /** Starts the browser for a hand-off. Tests pass a recorder: none of them opens a tab. */
+  spawn?: typeof spawn;
+  fileExists?: (path: string) => boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** The store's check is opened for the owner at most once in this long. */
+export const HUMAN_CHECK_OPEN_GAP_MS = 10 * 60_000;
+
+/** Where Chrome is installed on Windows when the config does not name a binary. */
+export function windowsChromeCandidates(env: NodeJS.ProcessEnv): string[] {
+  return [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA]
+    .filter((root): root is string => typeof root === "string" && root !== "")
+    .map((root) => win32.join(root, "Google", "Chrome", "Application", "chrome.exe"));
+}
+
+/**
+ * The command that opens the store's check page in a NORMAL tab, or null when that cannot
+ * be done without a shell. Unlike a typed hand-off target, this address is whatever the
+ * store redirected to and may hold any character, so it is only ever one argument of the
+ * browser binary itself. It never goes through cmd.exe, where "&" starts a second command:
+ * on Windows the binary must be found as an absolute path that exists, or nothing is opened.
+ */
+export function chromeOpenCheckCommand(
+  platform: NodeJS.Platform,
+  chrome: DaemonConfig["chrome"],
+  url: string,
+  deps: { exists: (path: string) => boolean; env: NodeJS.ProcessEnv },
+): { file: string; args: string[] } | null {
+  const profile = `--profile-directory=${chrome.profile_directory}`;
+  const extra = chrome.user_data_dir ? [`--user-data-dir=${chrome.user_data_dir}`] : [];
+  const args = [profile, ...extra, url];
+  if (platform === "win32") {
+    const binary = chrome.executable_path
+      ? [chrome.executable_path].filter((path) => win32.isAbsolute(path)).find(deps.exists)
+      : windowsChromeCandidates(deps.env).find(deps.exists);
+    return binary ? { file: binary, args } : null;
+  }
+  if (platform === "darwin") {
+    const binary =
+      chrome.executable_path ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    return deps.exists(binary) ? { file: binary, args } : null;
+  }
+  return { file: chrome.executable_path ?? "google-chrome", args };
 }
 
 export function chromeLaunchCommand(
@@ -149,10 +195,64 @@ export function chromeOpenUrlCommand(
   return { file: chrome.executable_path ?? "google-chrome", args: [profile, ...extra, url] };
 }
 
-export function createBrowserController(deps: ControllerDeps): BrowserController & SessionProvider {
+export function createBrowserController(
+  deps: ControllerDeps,
+): BrowserController & SessionProvider & { openHumanCheck(url: string): boolean } {
   const { config, paths } = deps;
   const log = deps.log.child({ part: "browser" });
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = deps.now ?? Date.now;
+  const spawnFn = deps.spawn ?? spawn;
+
+  /**
+   * Start the browser for a hand-off and report whether it started. A start that fails
+   * says so later, as an "error" event: with no listener that event would end the daemon.
+   */
+  const startBrowser = (command: { file: string; args: string[] }, hide: boolean): boolean => {
+    try {
+      const child = spawnFn(command.file, command.args, {
+        detached: true,
+        stdio: "ignore",
+        ...(hide ? { windowsHide: true } : {}),
+      });
+      child.on("error", (error) => {
+        log.warn("could not start the browser for a hand-off", {
+          error: String((error as Error).message).slice(0, 200),
+        });
+      });
+      child.unref();
+      return child.pid !== undefined;
+    } catch (error) {
+      log.warn("could not start the browser for a hand-off", {
+        error: String((error as Error).message).slice(0, 200),
+      });
+      return false;
+    }
+  };
+
+  let lastHumanCheckOpenAt = Number.NEGATIVE_INFINITY;
+  /**
+   * Put the store's "continue shopping" check in a normal tab for the owner. The address
+   * is checked again here, whoever asks. True only if the browser really was started.
+   */
+  const openHumanCheck = (url: string): boolean => {
+    const check = humanCheckUrl(url);
+    if (!check) return false;
+    if (now() - lastHumanCheckOpenAt < HUMAN_CHECK_OPEN_GAP_MS) return false;
+    const command = chromeOpenCheckCommand(paths.platform, config.chrome, check, {
+      exists: deps.fileExists ?? existsSync,
+      env: deps.env ?? process.env,
+    });
+    if (!command) {
+      log.warn("human check not opened", { reason: "no browser binary found to start" });
+      return false;
+    }
+    if (!startBrowser(command, false)) return false;
+    lastHumanCheckOpenAt = now();
+    // The path only: the rest of the address belongs to the store and the owner.
+    log.info("human check opened in a normal tab", { path: new URL(check).pathname });
+    return true;
+  };
   const pacingFile = join(paths.root, "pacing.json");
   let state: PacingState = emptyPacingState();
   if (existsSync(pacingFile)) {
@@ -316,6 +416,9 @@ export function createBrowserController(deps: ControllerDeps): BrowserController
       onPacingWait: (wait) => {
         log.info("pacing wait", { wait_s: Math.ceil(wait.ms / 1000), for: wait.why });
       },
+      // The store's "continue shopping" check goes to the owner in a normal tab; the
+      // automation tab never loads it and nothing here clicks it.
+      onHumanCheck: openHumanCheck,
       ...(archive ? { onPage: (seen) => archive.save(seen) } : {}),
       ...(config.window.fit_screen
         ? {
@@ -383,12 +486,8 @@ export function createBrowserController(deps: ControllerDeps): BrowserController
       signedIn = value;
     },
     showOnScreen(url) {
-      const command = chromeOpenUrlCommand(paths.platform, config.chrome, url);
-      spawn(command.file, command.args, {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      }).unref();
+      startBrowser(chromeOpenUrlCommand(paths.platform, config.chrome, url), true);
     },
+    openHumanCheck,
   };
 }

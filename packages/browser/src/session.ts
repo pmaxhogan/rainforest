@@ -52,6 +52,14 @@ export interface SessionOptions {
    * admission.ts). Diagnostics only: a throwing receiver is ignored.
    */
   onPacingWait?: (wait: { ms: number; why: string }) => void;
+  /**
+   * Asked to put the store's "continue shopping" check in front of the owner: a normal
+   * browser tab, never this session's. Called with the address humanCheckUrl accepted, at
+   * the moment the check is met and after the cool-down has started. Returns true only if
+   * a tab really was opened. Omitted, or throwing: nothing is opened. The session itself
+   * never clicks through that page: its own tab is put on a blank page first.
+   */
+  onHumanCheck?: (url: string) => boolean;
   log?: (line: string) => void;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -126,6 +134,30 @@ export function accountFriction(url: string): HumanKind | null {
   if (path.startsWith("/checkpoint") || path.startsWith("/ax/claim") || path.startsWith("/gp/aw/c"))
     return "soft_challenge";
   return null;
+}
+
+const MAX_HUMAN_CHECK_URL = 4096;
+
+/**
+ * The one page that may be handed to the owner in a normal tab: the store's own
+ * "continue shopping" check, https://www.amazon.com/checkpoint/..., exactly as the store
+ * redirected to it (the query is what makes the check answerable, so it is kept). Much
+ * narrower than accountFriction on purpose: no other host or subdomain, no port, no
+ * credentials, and not the sign-in, claim or captcha pages. Returns the address as the URL
+ * parser writes it, or null. Anything missing, malformed or oversized is null.
+ */
+export function humanCheckUrl(url: unknown): string | null {
+  if (typeof url !== "string" || url.length > MAX_HUMAN_CHECK_URL) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.hostname !== "www.amazon.com") return null;
+  if (parsed.port !== "" || parsed.username !== "" || parsed.password !== "") return null;
+  if (!parsed.pathname.toLowerCase().startsWith("/checkpoint/")) return null;
+  return parsed.href.length > MAX_HUMAN_CHECK_URL ? null : parsed.href;
 }
 
 const DRAG_BACKOFF_MS = [0, 150, 300, 600, 1200, 2000];
@@ -479,6 +511,7 @@ export class BrowserSession {
           seen: "redirect" as const,
           path: pathOnly(blocked.url),
           rule: blocked.verdict.rule,
+          url: blocked.url,
         };
         this.#options.log?.(
           `redirect refused: ${blocked.verdict.reason}/${blocked.verdict.rule} ${where.path}`,
@@ -528,7 +561,12 @@ export class BrowserSession {
     this.#options.log?.(`landed ${pathOnly(landedUrl)}${landed.allow ? "" : " (refused)"}`);
     if (!landed.allow) {
       await page.goto("about:blank").catch(() => {});
-      const where = { seen: "landed" as const, path: pathOnly(landedUrl), rule: landed.rule };
+      const where = {
+        seen: "landed" as const,
+        path: pathOnly(landedUrl),
+        rule: landed.rule,
+        url: landedUrl,
+      };
       if (landed.reason === "sign_in")
         this.#needsHuman("sign_in", "Amazon asked to sign in again", where);
       const friction = accountFriction(landedUrl);
@@ -598,30 +636,51 @@ export class BrowserSession {
   #needsHuman(
     kind: HumanKind,
     message: string,
-    where: { seen: FrictionSeen; path?: string; rule?: string; evidence?: string },
+    where: { seen: FrictionSeen; path?: string; rule?: string; evidence?: string; url?: string },
   ): never {
+    // The cool-down is started and saved before anything else is attempted.
     this.#options.pacer.coolDown(kind);
     this.#options.onPacingChange?.();
+    // The store's "continue shopping" check, and only that, is put in front of the owner
+    // in a normal tab. This session's own tab is already on a blank page by now.
+    const check = kind === "soft_challenge" ? humanCheckUrl(where.url) : null;
+    let opened = false;
+    if (check) {
+      try {
+        opened = this.#options.onHumanCheck?.(check) === true;
+      } catch {
+        opened = false;
+      }
+    }
     this.#options.log?.(
       `needs human: ${kind}, seen on ${where.seen}` +
         (where.path ? ` at ${where.path}` : "") +
         (where.rule ? ` (rule ${where.rule})` : "") +
-        (where.evidence ? ` (${where.evidence})` : ""),
+        (where.evidence ? ` (${where.evidence})` : "") +
+        (opened ? "; opened for the owner in a normal tab" : ""),
     );
-    throw new RfError("needs_human", message, {
-      kind,
-      details: {
-        cooling_down_until: this.#options.pacer.state.coolingDownUntil,
-        // Which page was being opened when it happened, so the owner can open the same
-        // page in a normal tab and clear the challenge there.
-        while_opening: pathOnly(this.#lastUrl),
-        // What gave it away: a redirect hop that was refused before it loaded, the URL
-        // the tab landed on, or the content of the page itself. Paths only.
-        seen: where.seen,
-        ...(where.path ? { friction_path: where.path } : {}),
-        ...(where.evidence ? { evidence: where.evidence } : {}),
+    throw new RfError(
+      "needs_human",
+      opened
+        ? `${message}; it is now open in a normal browser tab on that computer for the owner`
+        : message,
+      {
+        kind,
+        details: {
+          // True only when a normal tab really was opened for the owner just now.
+          ...(opened ? { opened_for_owner: true } : {}),
+          cooling_down_until: this.#options.pacer.state.coolingDownUntil,
+          // Which page was being opened when it happened, so the owner can open the same
+          // page in a normal tab and clear the challenge there.
+          while_opening: pathOnly(this.#lastUrl),
+          // What gave it away: a redirect hop that was refused before it loaded, the URL
+          // the tab landed on, or the content of the page itself. Paths only.
+          seen: where.seen,
+          ...(where.path ? { friction_path: where.path } : {}),
+          ...(where.evidence ? { evidence: where.evidence } : {}),
+        },
       },
-    });
+    );
   }
 
   async #capture(page: Page, kind: PageKind): Promise<Capture> {

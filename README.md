@@ -25,7 +25,9 @@ It deliberately cannot:
   automation tab, including redirects.
 - Type credentials, solve a captcha, or open a page the typed flows do not need. There is no
   generic "navigate" or "click" tool. A sign-in, captcha or checkpoint page stops the queue,
-  starts a cool-down and comes back as `needs_human`; a person has to deal with it.
+  starts a cool-down and comes back as `needs_human`; a person has to deal with it. Amazon's
+  "continue shopping" check is opened in a normal tab on that computer for you to click; the
+  daemon never clicks it.
 - Start a Subscribe & Save subscription. That is a recurring order, so `add_to_cart` refuses it and
   points to `show_on_screen`.
 - Go fast. Pacing is deliberate and is per computer: one page at a time, jittered gaps of 5 to 11

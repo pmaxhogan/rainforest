@@ -546,6 +546,8 @@ if (!start.ok) {
   describe("rails", () => {
     beforeEach(async () => {
       await h.reset();
+      h.humanChecks.urls.length = 0;
+      h.humanChecks.opens = true;
     });
     afterEach(async () => {
       h.clearCoolDown();
@@ -627,6 +629,9 @@ if (!start.ok) {
       expect(err.payload.kind).toBe("sign_in");
       expect(h.pacer.state.coolingDownUntil).toBeGreaterThan(Date.now());
       expect((await h.state()).trap_counts.sign_in).toBe(0);
+      // A sign-in page is never handed over as a "check": only the owner goes there.
+      expect(h.humanChecks.urls).toEqual([]);
+      expect(err.payload.details?.opened_for_owner).toBeUndefined();
       // While cooling down, nothing else loads.
       await expectRefusal(() => goto("/s?k=example"), "throttled");
     });
@@ -652,6 +657,9 @@ if (!start.ok) {
         const kept = h.pages[h.pages.length - 1]!;
         expect(kept.kind).toBe("search");
         expect(kept.html.length).toBeGreaterThan(100);
+        // Served in place there is no check address to hand over, so nothing is opened.
+        expect(h.humanChecks.urls).toEqual([]);
+        expect(err.payload.details?.opened_for_owner).toBeUndefined();
       });
     }
 
@@ -672,8 +680,36 @@ if (!start.ok) {
         expect(h.log.some((line) => /^needs human: .* seen on redirect at \//.test(line))).toBe(
           true,
         );
+        if (trap === "checkpoint") {
+          // The store's "continue shopping" check is handed to the owner: exactly the
+          // address the store redirected to, query and all, and the caller is told so.
+          // The automation tab itself never asked for it (the trap count above is 0).
+          expect(h.humanChecks.urls).toEqual([`${STOREFRONT}/checkpoint/continue?return_to=%2Fs`]);
+          expect(err.payload.details).toMatchObject({ opened_for_owner: true });
+          expect(err.payload.message).toMatch(/open in a normal browser tab/);
+          expect(h.log.some((line) => /opened for the owner in a normal tab$/.test(line))).toBe(
+            true,
+          );
+        } else {
+          // A captcha is not handed over by this path.
+          expect(h.humanChecks.urls).toEqual([]);
+          expect(err.payload.details?.opened_for_owner).toBeUndefined();
+          expect(err.payload.message).not.toMatch(/normal browser tab/);
+        }
       });
     }
+
+    it("when no tab could be opened for the check, the refusal does not claim one", async () => {
+      h.humanChecks.opens = false;
+      const err = await expectRefusal(() => goto("/s?k=example&mock=checkpoint"), "needs_human");
+      expect(err.payload.kind).toBe("soft_challenge");
+      // It was asked for, once, and the answer was no.
+      expect(h.humanChecks.urls).toHaveLength(1);
+      expect(err.payload.details?.opened_for_owner).toBeUndefined();
+      expect(err.payload.message).not.toMatch(/normal browser tab/);
+      expect(h.pacer.state.coolingDownUntil).toBeGreaterThan(Date.now());
+      expect((await h.state()).trap_counts.checkpoint).toBe(0);
+    });
 
     describe("with the storefront's service worker installed and active", () => {
       /**

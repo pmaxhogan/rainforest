@@ -151,7 +151,9 @@ assumes the others can fail (what each refuses is detailed in docs/SECURITY.md):
    checkpoint, challenge) are recognized by URL (also on a refused redirect hop) and by a content
    classifier. The call stops with `needs_human` (`kind`: `captcha`, `sign_in`, `soft_challenge`
    or `interstitial`) and the computer cools down, so every later call fails with `throttled`
-   until it ends. The daemon never tries to get past such a page. A throttle page cools down for
+   until it ends. The daemon never tries to get past such a page. The one thing it does with
+   one: Amazon's "continue shopping" check is opened in a normal tab for the owner to click
+   (never in the automation tab; details in docs/SECURITY.md). A throttle page cools down for
    a shorter time and returns `throttled`.
 
 Two caveats are worth knowing. The attach path uses Playwright's private APIs (the page's raw CDP
