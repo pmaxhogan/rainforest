@@ -28,10 +28,11 @@ It deliberately cannot:
   starts a cool-down and comes back as `needs_human`; a person has to deal with it.
 - Start a Subscribe & Save subscription. That is a recurring order, so `add_to_cart` refuses it and
   points to `show_on_screen`.
-- Go fast. Pacing is conservative on purpose and is per computer: one page at a time, jittered
-  gaps of 5 to 11 seconds, hourly and daily caps per page type and across all of them, a burst cap,
-  and a 60 minute cool-down after any captcha, sign-in or checkpoint page. An account driven from
-  two computers gets the sum of both, which is why the per-computer caps are low.
+- Go fast. Pacing is deliberate and is per computer: one page at a time, jittered gaps of 5 to 11
+  seconds, at most 16 page loads in any 10 minutes, 30 per hour and 200 per day, and a 60 minute
+  cool-down after any captcha, sign-in or checkpoint page. An account driven from two computers
+  gets the sum of both, so the caps are sized for two: together they stay under the one rate that
+  was seen to draw a checkpoint.
 
 Cart adds are two-step: `get_buying_options` returns short-lived offer ids and flags, and
 `add_to_cart` takes exactly one offer id, re-reads the offer, refuses flagged or changed offers

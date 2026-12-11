@@ -1,7 +1,8 @@
 /**
- * Conservative pacing for the real account: one page at a time per browser, jittered
- * gaps, hourly and daily caps per page type, and a cool-down after any captcha or
- * sign-in prompt. Pure state machine; the clock and randomness are injected.
+ * Pacing for the real account: one page at a time per browser, jittered gaps, a burst cap
+ * and hourly and daily caps, and a cool-down after any captcha or sign-in prompt. The caps
+ * are the level a computer has been seen to run without friction, not a guess below it.
+ * Pure state machine; the clock and randomness are injected.
  */
 
 export type PageType =
@@ -30,37 +31,52 @@ export interface BurstCap {
   windowMs: number;
 }
 
+/**
+ * Each page type's own caps. The store's page types match the caps across types, so a
+ * type's own cap never refuses a load that the caps across types would allow: when they
+ * were lower, a run of order or product pages was refused for 40 to 50 minutes with room
+ * to spare, and nothing observed says the mix of page types matters. An owner can still
+ * lower one type in the config. Price history pages belong to other sites and keep their
+ * own small budget.
+ */
 export const DEFAULT_CAPS: Readonly<Record<Exclude<PageType, "none">, Caps>> = {
-  search: { perHour: 15, perDay: 100 },
-  product: { perHour: 15, perDay: 120 },
-  offers: { perHour: 15, perDay: 100 },
-  reviews: { perHour: 15, perDay: 120 },
-  account: { perHour: 12, perDay: 80 },
-  cart: { perHour: 15, perDay: 120 },
-  list: { perHour: 12, perDay: 80 },
+  search: { perHour: 30, perDay: 200 },
+  product: { perHour: 30, perDay: 200 },
+  offers: { perHour: 30, perDay: 200 },
+  reviews: { perHour: 30, perDay: 200 },
+  account: { perHour: 30, perDay: 200 },
+  cart: { perHour: 30, perDay: 200 },
+  list: { perHour: 30, perDay: 200 },
   price_history: { perHour: 6, perDay: 30 },
 };
 
 export const MIN_GAP_MS = 5000;
 export const MAX_GAP_MS = 11_000;
-/** Cap across ALL page types together: per-type caps alone add up to too much traffic. */
-// Per device. An account is usually driven from two computers, and Amazon counts the
-// account, so each device gets half of what one browser was seen to tolerate.
-// The hourly and burst caps are what the observed friction tracked; the daily cap is a
-// backstop only.
-export const GLOBAL_CAPS: Caps = { perHour: 15, perDay: 200 };
 /**
- * Burst cap across all page types. Measured: about 63 loads in 47 minutes, 13 of them in
- * the last 10, drew a "continue shopping" checkpoint. These limits stay far below that.
+ * Caps across ALL page types together, per computer.
+ *
+ * What three and a half weeks of production logs on two computers showed: no captcha and
+ * no throttling page at any rate that was run. One computer ran 16 loads in 10 minutes and
+ * 30 in an hour, more than once, without friction, and in the busiest clean hour the two
+ * computers together made about 45 loads. The one rate-linked checkpoint on record came at
+ * about 80 loads an hour (63 in 47 minutes). An account is usually driven from two
+ * computers and the store may count the account, so two full budgets (60 an hour) must
+ * stay below that. Anything higher is untested: an owner can try it on one computer with
+ * the config (see CAP_CEILINGS). The daily cap is a backstop only.
  */
-export const BURST_CAP = { loads: 6, windowMs: 10 * 60_000 } as const;
+export const GLOBAL_CAPS: Caps = { perHour: 30, perDay: 200 };
+/** Burst cap across all page types: the most loads in any 10 minutes. See GLOBAL_CAPS. */
+export const BURST_CAP = { loads: 16, windowMs: 10 * 60_000 } as const;
 export const DEFAULT_COOLDOWN_MS = 60 * 60_000;
 
 /**
  * The most an owner may raise the caps to on one computer (config `pacing`). The burst
  * window itself is not adjustable. Anything above these is refused when the config loads.
+ * Nothing above the defaults is known to be safe: the ceilings only bound an owner's own
+ * trial, and the hourly one is above the one observed trigger on purpose, so that trial
+ * can find out whether it was the rate at all.
  */
-export const CAP_CEILINGS = { burstLoads: 20, perHour: 40, perDay: 400 } as const;
+export const CAP_CEILINGS = { burstLoads: 40, perHour: 90, perDay: 800 } as const;
 
 /** Cap overrides for one computer. Anything left out keeps its default. */
 export interface PacingOverrides {

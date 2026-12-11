@@ -15,17 +15,51 @@ function clock(start = 1_000_000_000) {
   return { now: () => t, advance: (ms: number) => (t += ms) };
 }
 
-test("caps stay far below the traffic level that drew a checkpoint", () => {
-  expect(GLOBAL_CAPS.perHour).toBeLessThanOrEqual(15);
-  expect(BURST_CAP.loads).toBeLessThanOrEqual(6);
+test("the shipped caps are the level one computer ran clean, and two computers stay under the one observed trigger", () => {
+  // Hardcoded on purpose: these are the numbers the production logs support, and moving
+  // one is a deliberate, reviewed change. One computer ran 16 loads in 10 minutes and 30
+  // in an hour without friction; about 80 loads an hour drew a checkpoint once. An account
+  // is usually driven from two computers, so two full budgets must stay below that.
+  expect(BURST_CAP).toEqual({ loads: 16, windowMs: 600_000 });
+  expect(GLOBAL_CAPS).toEqual({ perHour: 30, perDay: 200 });
+  expect(2 * GLOBAL_CAPS.perHour).toBeLessThan(80);
   expect(MIN_GAP_MS).toBeGreaterThanOrEqual(5000);
-  for (const caps of Object.values(DEFAULT_CAPS))
+});
+
+test("no store page type binds below the caps across types; third-party price pages keep their own", () => {
+  // Hardcoded on purpose, with a membership assertion: a new page type must be given its
+  // caps deliberately. A type's own cap used to refuse a caller for 40 to 50 minutes while
+  // the caps across types still had room, and nothing observed says the mix matters.
+  expect(DEFAULT_CAPS).toEqual({
+    search: { perHour: 30, perDay: 200 },
+    product: { perHour: 30, perDay: 200 },
+    offers: { perHour: 30, perDay: 200 },
+    reviews: { perHour: 30, perDay: 200 },
+    account: { perHour: 30, perDay: 200 },
+    cart: { perHour: 30, perDay: 200 },
+    list: { perHour: 30, perDay: 200 },
+    price_history: { perHour: 6, perDay: 30 },
+  });
+  expect(Object.keys(DEFAULT_CAPS).sort()).toEqual([
+    "account",
+    "cart",
+    "list",
+    "offers",
+    "price_history",
+    "product",
+    "reviews",
+    "search",
+  ]);
+  for (const caps of Object.values(DEFAULT_CAPS)) {
     expect(caps.perHour).toBeLessThanOrEqual(GLOBAL_CAPS.perHour);
+    expect(caps.perDay).toBeLessThanOrEqual(GLOBAL_CAPS.perDay);
+  }
 });
 
 test("the ceilings an owner may raise the caps to are these and no higher", () => {
-  // Hardcoded on purpose: raising a ceiling is a deliberate, reviewed change.
-  expect(CAP_CEILINGS).toEqual({ burstLoads: 20, perHour: 40, perDay: 400 });
+  // Hardcoded on purpose: raising a ceiling is a deliberate, reviewed change. Above the
+  // defaults nothing is known to be safe; the ceilings only bound an owner's own trial.
+  expect(CAP_CEILINGS).toEqual({ burstLoads: 40, perHour: 90, perDay: 800 });
   expect(BURST_CAP.windowMs).toBe(600_000);
 });
 
@@ -111,12 +145,17 @@ test("the global cap bounds all page types together", () => {
   const c = clock();
   const p = new Pacer({ now: c.now });
   const types = ["search", "product", "cart", "list"] as const;
+  // One load every 100 s: never more than 6 in any 10 minutes, so the burst cap has room
+  // and the cap across types is what refuses.
   for (let i = 0; i < GLOBAL_CAPS.perHour; i++) {
     p.record(types[i % types.length]!);
-    c.advance(20_000);
+    c.advance(100_000);
   }
+  expect(p.burst().used_at.length).toBeLessThan(BURST_CAP.loads);
   const refused = p.plan("account");
   expect(!refused.ok && refused.reason).toBe("hourly_cap");
+  // The oldest load leaves the hour 600 s from now (30 loads, 100 s apart, the last 100 s ago).
+  expect(!refused.ok && refused.retryAfterMs).toBe(600_000);
   expect(p.plan("none").ok).toBe(true);
 });
 
@@ -147,8 +186,11 @@ function afterSession(options: ConstructorParameters<typeof Pacer>[0] = {}) {
   return { c, p, at };
 }
 
+/** A computer whose burst cap the six-load session fills exactly. */
+const SIX = { burst: { loads: 6 } } as const;
+
 test("waitFor is the exact time until the needed loads fit the burst window", () => {
-  const { c, p } = afterSession();
+  const { c, p } = afterSession(SIX);
   c.advance(14_000); // 54 s after the first load
   expect(p.headroom("cart")).toBe(0);
   // Four loads fit once the four oldest have left the 10 minute window: the fourth was at
@@ -164,7 +206,7 @@ test("waitFor is the exact time until the needed loads fit the burst window", ()
 });
 
 test("waitFor agrees with plan: a load is refused until the wait has passed", () => {
-  const { c, p } = afterSession();
+  const { c, p } = afterSession(SIX);
   const wait = p.waitFor({ search: 1 });
   expect(wait).toBeGreaterThan(0);
   c.advance(wait! - 1);
@@ -190,14 +232,14 @@ test("waitFor is 0 with room, covers the cool-down and is null when it can never
 test("waitFor follows the hourly cap when that is what binds", () => {
   const c = clock();
   const p = new Pacer({ now: c.now });
-  // One load every 3 minutes: never more than 4 in any 10 minutes, 15 in 42 minutes.
+  // One load every 100 s: never more than 6 in any 10 minutes, 30 in 50 minutes.
   for (let i = 0; i < GLOBAL_CAPS.perHour; i++) {
     p.record(i % 2 === 0 ? "product" : "cart");
-    c.advance(180_000);
+    c.advance(100_000);
   }
-  // Now 45 min after the first load. Two more fit once the two oldest are an hour old:
-  // the second was at 3 min, so at 63 min.
-  expect(p.waitFor({ list: 2 })).toBe(18 * 60_000);
+  // Now 3000 s after the first load. Two more fit once the two oldest are an hour old:
+  // the second was at 100 s, so at 3700 s.
+  expect(p.waitFor({ list: 2 })).toBe(700_000);
 });
 
 test("waitFor counts a type's own cap", () => {
@@ -213,13 +255,13 @@ test("waitFor counts a type's own cap", () => {
 });
 
 test("overrides raise the burst and global caps for one computer; defaults do not move", () => {
-  const { c, p } = afterSession({ burst: { loads: 16 }, global: { perHour: 30 } });
+  const { c, p } = afterSession({ burst: { loads: 24 }, global: { perHour: 45 } });
   c.advance(14_000);
-  expect(p.limits.burst).toEqual({ loads: 16, windowMs: BURST_CAP.windowMs });
-  expect(p.limits.global).toEqual({ perHour: 30, perDay: GLOBAL_CAPS.perDay });
+  expect(p.limits.burst).toEqual({ loads: 24, windowMs: BURST_CAP.windowMs });
+  expect(p.limits.global).toEqual({ perHour: 45, perDay: GLOBAL_CAPS.perDay });
   expect(p.waitFor({ cart: 2, product: 2 })).toBe(0);
-  expect(p.headroom("cart")).toBe(10);
-  expect(p.budget().all).toEqual({ hour_left: 24, day_left: GLOBAL_CAPS.perDay - 6 });
+  expect(p.headroom("cart")).toBe(18);
+  expect(p.budget().all).toEqual({ hour_left: 39, day_left: GLOBAL_CAPS.perDay - 6 });
   expect(new Pacer().limits.burst.loads).toBe(BURST_CAP.loads);
   expect(new Pacer().limits.global).toEqual(GLOBAL_CAPS);
 });
@@ -250,7 +292,7 @@ test("summary says how many loads fit now and when one more does", () => {
   p.record("search");
   c.advance(30_000);
   expect(p.summary()).toEqual({ loads_left: BURST_CAP.loads - 1, next_free_in_s: 570 });
-  const full = afterSession();
+  const full = afterSession(SIX);
   full.c.advance(14_000);
   expect(full.p.summary()).toEqual({ loads_left: 0, next_free_in_s: 546 });
   full.p.coolDown("captcha");

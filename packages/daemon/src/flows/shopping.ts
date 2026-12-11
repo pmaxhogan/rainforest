@@ -19,7 +19,7 @@ import {
   pageBody,
   readPage,
   rememberCapture,
-  requireBudget,
+  awaitBudget,
   settle,
   type Flow,
 } from "./common.ts";
@@ -182,7 +182,7 @@ export const getBuyingOptions: Flow = async (args, ctx) => {
     // other product reads leave it open and share their capture). Both loads must fit
     // before either is made: a product page whose panel is then refused is a wasted load.
     const open = openCapture(p, url);
-    requireBudget(ctx, open ? { offers: 1 } : { product: 1, offers: 1 });
+    await awaitBudget(ctx, p, open ? { offers: 1 } : { product: 1, offers: 1 });
     let capture: Capture;
     if (open) {
       capture = { ...open, kind: "offers" };

@@ -10,7 +10,9 @@ import {
   portInUse,
   sanitizeBounds,
   type Broker,
+  type CallLimits,
   type PacingState,
+  type PageContext,
   type WindowBounds,
 } from "@rainforest/browser";
 import { classifyInterstitial } from "@rainforest/parsers";
@@ -58,9 +60,18 @@ export async function browserRunning(platform: NodeJS.Platform): Promise<boolean
 
 const INSTANCE_WAIT_MS = 45_000;
 
+/** What a flow uses of the browser session: one unit of work at a time, with the tab. */
+export interface FlowSession {
+  run<T>(
+    work: (ctx: PageContext) => Promise<T>,
+    maxQueue?: number,
+    limits?: CallLimits,
+  ): Promise<T>;
+}
+
 export interface SessionProvider {
   /** The session, created on first use. Throws a structured error when not set up. */
-  session(): Promise<BrowserSession>;
+  session(): Promise<FlowSession>;
   pacer(): Pacer;
   setSignedIn(value: boolean | null): void;
   /** Hand a page to the human: a normal, non-automation tab brought to the front. */
@@ -300,6 +311,11 @@ export function createBrowserController(deps: ControllerDeps): BrowserController
         return hit ? { kind: hit.kind, evidence: hit.evidence } : null;
       },
       onPacingChange: savePacing,
+      // One line per wait, so the log shows how often a call waited for the budget where
+      // it used to be refused, and for how long.
+      onPacingWait: (wait) => {
+        log.info("pacing wait", { wait_s: Math.ceil(wait.ms / 1000), for: wait.why });
+      },
       ...(archive ? { onPage: (seen) => archive.save(seen) } : {}),
       ...(config.window.fit_screen
         ? {

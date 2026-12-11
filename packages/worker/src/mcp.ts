@@ -48,7 +48,8 @@ const INSTRUCTIONS =
   "now) and, when the budget is partly used, pacing.next_free_in_s. Costs: search and the product reads 1 load " +
   "each, get_buying_options 2 (1 right after a product read of the same item), add_to_cart 4, the other cart " +
   "and list writes 2 to 4. Plan before spending: skip reads you do not need, keep enough loads for the writes " +
-  "you intend, and do not repeat a call to check a result. A throttled error's retry_after_s is the exact " +
+  "you intend, and do not repeat a call to check a result. A wait of under a minute for the budget is made " +
+  "inside the call, so a throttled error means a longer one: its retry_after_s is the exact " +
   "wait; wait that long, not longer, and do not retry sooner. A write that fails with details.write " +
   '"unverified" had already clicked: the change may have been made, so read the cart or list before retrying.';
 

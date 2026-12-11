@@ -77,15 +77,15 @@ describe("config", () => {
     const c = parseConfig({
       ...minimal,
       pacing: {
-        burst: { loads: 20 },
-        all: { per_hour: 40, per_day: 400 },
+        burst: { loads: 40 },
+        all: { per_hour: 90, per_day: 800 },
         product: { per_hour: 20 },
         price_history: { per_day: 10 },
       },
     });
     expect(pacingOverrides(c.pacing)).toEqual({
-      burst: { loads: 20 },
-      global: { perHour: 40, perDay: 400 },
+      burst: { loads: 40 },
+      global: { perHour: 90, perDay: 800 },
       caps: { product: { perHour: 20 }, price_history: { perDay: 10 } },
     });
     expect(pacingOverrides(parseConfig(minimal).pacing)).toEqual({});
@@ -95,10 +95,10 @@ describe("config", () => {
   // Hardcoded on purpose: one above each ceiling, and every shape that could loosen a
   // limit by accident, must be a config error.
   test.each([
-    ["burst above the ceiling", { burst: { loads: 21 } }, "pacing.burst.loads"],
-    ["hourly cap above the ceiling", { all: { per_hour: 41 } }, "pacing.all.per_hour"],
-    ["daily cap above the ceiling", { all: { per_day: 401 } }, "pacing.all.per_day"],
-    ["a type's hourly cap above the ceiling", { cart: { per_hour: 41 } }, "pacing.cart.per_hour"],
+    ["burst above the ceiling", { burst: { loads: 41 } }, "pacing.burst.loads"],
+    ["hourly cap above the ceiling", { all: { per_hour: 91 } }, "pacing.all.per_hour"],
+    ["daily cap above the ceiling", { all: { per_day: 801 } }, "pacing.all.per_day"],
+    ["a type's hourly cap above the ceiling", { cart: { per_hour: 91 } }, "pacing.cart.per_hour"],
     ["a zero cap", { burst: { loads: 0 } }, "pacing.burst.loads"],
     ["a fractional cap", { all: { per_hour: 12.5 } }, "pacing.all.per_hour"],
     ["a cap that is not a number", { all: { per_hour: "30" } }, "pacing.all.per_hour"],
@@ -117,6 +117,17 @@ describe("config", () => {
     expect((error as ConfigError).issues.join("\n")).toContain(path);
   });
 
+  test("a config written before the defaults moved still loads and still means what it said", () => {
+    // Hardcoded on purpose: this is the shape a computer already has on disk. A value that
+    // was an increase when it was written is now the default; it must stay valid, because a
+    // config that fails validation stops the daemon.
+    const c = parseConfig({
+      ...minimal,
+      pacing: { burst: { loads: 16 }, all: { per_hour: 30 } },
+    });
+    expect(pacingOverrides(c.pacing)).toEqual({ burst: { loads: 16 }, global: { perHour: 30 } });
+  });
+
   test("pacing caps are clamped again when they reach the pacer", () => {
     const tooHigh = {
       burst: { loads: 500 },
@@ -124,9 +135,9 @@ describe("config", () => {
       cart: { per_hour: 500 },
     };
     expect(pacingOverrides(tooHigh)).toEqual({
-      burst: { loads: 20 },
-      global: { perHour: 40, perDay: 400 },
-      caps: { cart: { perHour: 40 } },
+      burst: { loads: 40 },
+      global: { perHour: 90, perDay: 800 },
+      caps: { cart: { perHour: 90 } },
     });
   });
 

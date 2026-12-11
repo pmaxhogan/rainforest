@@ -7,7 +7,13 @@ import {
   type ParseResult,
   type Parser,
 } from "@rainforest/core";
-import type { LoadNeeds, PacedType, PageContext, PageType } from "@rainforest/browser";
+import {
+  MAX_PACING_WAIT_MS,
+  type LoadNeeds,
+  type PacedType,
+  type PageContext,
+  type PageType,
+} from "@rainforest/browser";
 import type { SessionProvider } from "../browser-controller.ts";
 
 export const AMAZON = "https://www.amazon.com";
@@ -248,20 +254,29 @@ export function maxCharsOf(args: Record<string, unknown>): number | undefined {
   return typeof args.max_chars === "number" ? args.max_chars : undefined;
 }
 
+/** Why a set of page loads does not fit the pacing budget right now. */
+interface Shortfall {
+  /** How long until all of them fit; null when a cap is smaller than the need. */
+  waitMs: number | null;
+  /** The browser is cooling down after an account prompt: never waited out. */
+  cooling: boolean;
+  /** The refusal, ready to throw. */
+  error: RfError;
+}
+
 /**
- * Refuse to start a multi-step flow unless every page load it needs fits the pacing
- * budget right now. A write that could not read the result back would be worse than a
- * write that never started. `retry_after_s` is the real wait, computed from the recorded
- * load times. `note` may add a sentence that depends on that wait.
+ * Do the page loads a flow needs fit the pacing budget right now? Null when they do,
+ * otherwise the refusal. `retry_after_s` is the real wait, computed from the recorded load
+ * times. `note` may add a sentence that depends on that wait.
  */
-export function requireBudget(
+function budgetShortfall(
   ctx: FlowContext,
   needs: LoadNeeds,
   note?: (waitMs: number) => string | undefined,
-): void {
+): Shortfall | null {
   const pacer = ctx.browser.pacer();
   const wait = pacer.waitFor(needs);
-  if (wait === 0) return;
+  if (wait === 0) return null;
   const wanted = (Object.entries(needs) as [PacedType, number | undefined][]).filter(
     (entry): entry is [PacedType, number] => (entry[1] ?? 0) > 0,
   );
@@ -282,29 +297,84 @@ export function requireBudget(
     ...(limitedBy ? { limited_by: limitedBy } : {}),
   };
   if (wait === null) {
-    throw new RfError(
-      "throttled",
-      `this action needs ${loads} page loads at once, more than this computer's pacing caps allow`,
-      { details },
-    );
+    return {
+      waitMs: null,
+      cooling: false,
+      error: new RfError(
+        "throttled",
+        `this action needs ${loads} page loads at once, more than this computer's pacing caps allow`,
+        { details },
+      ),
+    };
   }
   const cooling = pacer.plan("none");
   if (!cooling.ok) {
-    throw new RfError("throttled", "this browser is cooling down after an account prompt", {
-      retry_after_s: Math.ceil(wait / 1000),
-      details: { ...details, reason: pacer.state.coolDownReason },
-    });
+    return {
+      waitMs: wait,
+      cooling: true,
+      error: new RfError("throttled", "this browser is cooling down after an account prompt", {
+        retry_after_s: Math.ceil(wait / 1000),
+        details: { ...details, reason: pacer.state.coolDownReason },
+      }),
+    };
   }
   const retry = Math.ceil(wait / 1000);
   const extra = note?.(wait);
-  throw new RfError(
-    "throttled",
-    `this action needs ${loads} page loads and only ${available} fit the pacing budget right now` +
-      (limitedBy ? ` (the ${limitedBy} page cap is what limits it)` : "") +
-      `; all ${loads} fit in ${retry} s` +
-      (extra ? `. ${extra}` : ""),
-    { retry_after_s: retry, details },
-  );
+  return {
+    waitMs: wait,
+    cooling: false,
+    error: new RfError(
+      "throttled",
+      `this action needs ${loads} page loads and only ${available} fit the pacing budget right now` +
+        (limitedBy ? ` (the ${limitedBy} page cap is what limits it)` : "") +
+        `; all ${loads} fit in ${retry} s` +
+        (extra ? `. ${extra}` : ""),
+      { retry_after_s: retry, details },
+    ),
+  };
+}
+
+/** Could a short wait inside the call fix this shortfall? The session has the last word. */
+function waitable(short: Shortfall): short is Shortfall & { waitMs: number } {
+  return short.waitMs !== null && !short.cooling && short.waitMs <= MAX_PACING_WAIT_MS;
+}
+
+/**
+ * Refuse unless every page load a multi-step flow needs fits the pacing budget right now.
+ * A write that could not read the result back would be worse than a write that never
+ * started.
+ */
+export function requireBudget(
+  ctx: FlowContext,
+  needs: LoadNeeds,
+  note?: (waitMs: number) => string | undefined,
+): void {
+  const short = budgetShortfall(ctx, needs, note);
+  if (short) throw short.error;
+}
+
+/**
+ * The same check for a call that holds the browser: when the loads will all fit within a
+ * short wait, wait for them here, before the first one, instead of refusing. Refusing made
+ * the caller come back for a wait of a few seconds; and nothing else loads a page while
+ * this call holds the browser, so what fits after the wait still fits when the flow needs
+ * it. How long a call may wait is the session's decision (see admission.ts in the browser
+ * package): a call short of time, a longer wait and a cool-down are refused as before.
+ */
+export async function awaitBudget(
+  ctx: FlowContext,
+  page: PageContext,
+  needs: LoadNeeds,
+  note?: (waitMs: number) => string | undefined,
+): Promise<void> {
+  for (;;) {
+    const short = budgetShortfall(ctx, needs, note);
+    if (!short) return;
+    if (!waitable(short)) throw short.error;
+    const loads = Object.values(needs).reduce((sum: number, n) => sum + (n ?? 0), 0);
+    if (!(await page.waitForPacing(short.waitMs, `flow that needs ${loads} page loads`)))
+      throw short.error;
+  }
 }
 
 /**
@@ -338,10 +408,12 @@ export async function readBack<T>(
 
 /**
  * Run a multi-step flow with the browser to itself. The budget is checked twice: once
- * before the browser is touched (a cheap refusal), and again once this call holds the
- * browser, because calls queued ahead of it may have spent the budget in the meantime.
- * Nothing else loads a page while the call holds the browser, so the second check holds
- * for the whole flow.
+ * before the browser is touched (a cheap refusal of what no short wait could fix), and
+ * again once this call holds the browser, because calls queued ahead of it may have spent
+ * the budget in the meantime. That second check waits out a short shortfall (awaitBudget).
+ * Nothing else loads a page while the call holds the browser, so once the loads fit they
+ * fit for the whole flow: the wait is always before the first load, never between a click
+ * and the read of its result.
  */
 export async function runWithBudget<T>(
   ctx: FlowContext,
@@ -349,10 +421,11 @@ export async function runWithBudget<T>(
   work: (page: PageContext) => Promise<T>,
   note?: (waitMs: number) => string | undefined,
 ): Promise<T> {
-  requireBudget(ctx, needs, note);
+  const short = budgetShortfall(ctx, needs, note);
+  if (short && !waitable(short)) throw short.error;
   const session = await ctx.browser.session();
   return await session.run(async (page) => {
-    requireBudget(ctx, needs, note);
+    await awaitBudget(ctx, page, needs, note);
     return await work(page);
   });
 }

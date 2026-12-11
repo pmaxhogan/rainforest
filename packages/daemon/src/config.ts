@@ -55,7 +55,7 @@ const updateSchema = z.object({
 
 /**
  * Optional pacing caps for THIS computer only; the shipped defaults do not move. Example:
- * { "burst": { "loads": 12 }, "all": { "per_hour": 30 }, "product": { "per_hour": 20 } }.
+ * { "burst": { "loads": 24 }, "all": { "per_hour": 45 }, "product": { "per_hour": 20 } }.
  * `burst.loads` is the number of page loads allowed in any 10 minutes, `all` the caps
  * across page types, and a page type name its own caps. Strict on purpose: an unknown key
  * or a value above the ceiling is a config error, never a silently looser limit. The gap

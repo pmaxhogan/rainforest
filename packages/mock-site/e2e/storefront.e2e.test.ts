@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, test } from "vitest";
 import { RfError } from "@rainforest/core";
-import { MIN_GAP_MS, rawClient } from "@rainforest/browser";
+import { BURST_CAP, MIN_GAP_MS, rawClient } from "@rainforest/browser";
 import { guardedClick } from "../../daemon/src/flows/click-guard.ts";
 import { MAX_QUANTITY_STEPS } from "../../daemon/src/flows/cart-writes.ts";
 import { clearCaptureCache } from "../../daemon/src/flows/common.ts";
@@ -802,6 +802,30 @@ if (!start.ok) {
       const first = hits.find((x) => x.search.includes("first"))!;
       const second = hits.find((x) => x.search.includes("second"))!;
       expect(second.at - first.at).toBeGreaterThanOrEqual(MIN_GAP_MS - 150);
+    });
+
+    it("a cap that frees a load in a few seconds is waited out inside the call, not refused", async () => {
+      pacer.fast = false;
+      // The whole 10 minute burst, used 3 seconds short of 10 minutes ago.
+      const used = Date.now() - BURST_CAP.windowMs + 3000;
+      pacer.state.loads = { search: Array.from({ length: BURST_CAP.loads }, () => used) };
+      pacer.state.lastLoadAt = used;
+      const started = Date.now();
+      try {
+        expect(pacer.plan("search")).toMatchObject({ ok: false, reason: "hourly_cap" });
+        await goto("/s?k=waited");
+      } finally {
+        pacer.fast = true;
+        pacer.state.loads = {};
+        pacer.state.lastLoadAt = 0;
+      }
+      const hit = (await h.state()).hits.find((x) => x.search.includes("waited"))!;
+      // The page was loaded, and only once the oldest loads had left the window.
+      expect(hit.at - started).toBeGreaterThanOrEqual(2500);
+      expect(hit.at).toBeGreaterThanOrEqual(used + BURST_CAP.windowMs);
+      expect(
+        h.log.some((line) => /^pacing wait \d s for a search load \(hourly_cap\)$/.test(line)),
+      ).toBe(true);
     });
   });
 }

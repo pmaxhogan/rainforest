@@ -209,11 +209,13 @@ The six implemented writes (`add_to_cart`, `remove_from_cart`, `save_for_later`,
 `delete_saved_item`, `remove_from_list`) share one shape, so a change is never trusted without
 being read back:
 
-1. check that every page load the flow needs fits the pacing budget right now, and refuse with
-   `throttled` before touching anything if not (a write that cannot read its result back is worse
-   than one that never starts). The check runs twice: when the call arrives, and again once the
-   call holds the browser, because calls queued ahead of it may have spent the budget meanwhile.
-   The refusal's `retry_after_s` is the computed time until all of the flow's loads fit;
+1. check that every page load the flow needs fits the pacing budget, and refuse with `throttled`
+   before touching anything if not (a write that cannot read its result back is worse than one
+   that never starts). The check runs twice: when the call arrives, and again once the call holds
+   the browser, because calls queued ahead of it may have spent the budget meanwhile. When all of
+   the loads will fit within a minute, the call waits for them there, before its first load (see
+   Pacing and cool-down), so a wait never falls between a click and the read of its result. The
+   refusal's `retry_after_s` is the computed time until all of the flow's loads fit;
 2. read the cart or list, and find the exact line the caller named (otherwise `not_found` with the
    observed state);
 3. click that line's own control through the click guard, once, never retrying;
@@ -370,14 +372,21 @@ The flow adds `meta` (`url`, `retrieved_at`, `warnings`, `unparsed_text_chars`) 
 Implemented in `packages/browser/src/pacing.ts` as a pure state machine with an injected clock. All
 of it is per computer: the daemon knows nothing of what another computer has loaded. Amazon counts
 the account, and one account is often driven from two computers, so an account driven from two
-computers gets the sum of both budgets. That is why the caps are deliberately low (each computer
-gets half of what one browser was seen to tolerate).
+computers gets the sum of both budgets. That is why the caps are sized for two: each computer gets
+a level that one computer was seen to run without friction, and two computers at that level
+together stay under the one rate at which a checkpoint was seen (about 80 loads per hour). The
+comment on `GLOBAL_CAPS` in that file has the numbers.
 
 - One page load at a time per computer (the session queue).
 - A random gap of 5 to 11 seconds between loads.
 - Per page-type caps per rolling hour and per rolling day, and a cap across all types together
-  (15 per hour, 200 per day); the per-type table is in docs/TOOLS.md. Fragments count as loads.
-- A burst cap: at most 6 loads in any 10 minutes, across all types.
+  (30 per hour, 200 per day); the per-type table is in docs/TOOLS.md. Fragments count as loads.
+- A burst cap: at most 16 loads in any 10 minutes, across all types.
+- A cap frees a load at a known time. When that is a short wait, the call waits inside the session
+  instead of being refused (`packages/browser/src/admission.ts`): at most 60 seconds per call over
+  all of its loads, and only when the call still has 90 seconds left for its own work before its
+  deadline. The store sees the same loads at the same earliest moments; the caller is spared a
+  failed call and a retry. A cool-down is never waited out. Each wait is logged as `pacing wait`.
 - A cool-down of 60 minutes after any captcha, sign-in prompt, checkpoint or other human-only
   page, and of 10 minutes when Amazon throttles. While cooling down, the browser refuses to attach
   or load and returns `throttled` with `retry_after_s`; `list_browsers` shows `cooling_down_until`
@@ -394,7 +403,7 @@ gets half of what one browser was seen to tolerate).
 
 The caps above are the shipped defaults. A `pacing` object in one computer's `config.json` changes
 them for that computer only (the burst loads, the caps across types and each type's caps), within
-hard ceilings (20 loads per 10 minutes, 40 per hour, 400 per day) that the config schema enforces
+hard ceilings (40 loads per 10 minutes, 90 per hour, 800 per day) that the config schema enforces
 and the daemon clamps to again. The gap between loads, the burst window and the cool-downs are not
 adjustable. The daemon logs the limits in force when it starts.
 

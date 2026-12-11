@@ -1,8 +1,16 @@
 import { describe, expect, test } from "vitest";
-import { RfError } from "@rainforest/core";
-import { DEFAULT_COOLDOWN_MS, Pacer, type PageContext } from "@rainforest/browser";
+import { RfError, getTool } from "@rainforest/core";
+import {
+  Admission,
+  DEADLINE_RESERVE_MS,
+  DEFAULT_COOLDOWN_MS,
+  Pacer,
+  type CallLimits,
+  type PageContext,
+} from "@rainforest/browser";
 import { createBrowserController, type SessionProvider } from "../src/browser-controller.ts";
 import {
+  awaitBudget,
   readBack,
   requireBudget,
   runWithBudget,
@@ -10,6 +18,7 @@ import {
   settle,
   type FlowContext,
 } from "../src/flows/common.ts";
+import { createRouter, forCall } from "../src/flows/index.ts";
 import { OFFER_TOKEN_TTL_MS } from "../src/flows/offer-token.ts";
 import { nullLogger } from "../src/log.ts";
 import { sampleConfig } from "./fakes.ts";
@@ -20,14 +29,43 @@ function clock(start = 1_000_000_000) {
   return { now: () => t, advance: (ms: number) => (t += ms) };
 }
 
-/** A session whose `run` gives one call at a time the browser, like the real one. */
-function fakeProvider(pacer: Pacer) {
+interface Waiting {
+  /** Moves the test clock, so a wait made by the call passes at once. */
+  advance: (ms: number) => unknown;
+  /** The limits of the tool call, as the router hands them to the session. */
+  limits?: CallLimits;
+}
+
+/**
+ * A session whose `run` gives one call at a time the browser, like the real one, and
+ * whose page waits for the pacing budget the way the real session does (admission.ts).
+ */
+function fakeProvider(pacer: Pacer, now: () => number, waiting?: Waiting) {
   let queue: Promise<unknown> = Promise.resolve();
   let attached = 0;
-  const page = {} as PageContext;
+  const slept: number[] = [];
+  const admit = (): Admission =>
+    new Admission({
+      pacer,
+      now,
+      sleep: async (ms) => {
+        slept.push(ms);
+        waiting?.advance(ms);
+      },
+      ...(waiting?.limits ? { limits: waiting.limits } : {}),
+    });
+  let admission = admit();
+  const page = {
+    waitForPacing: (ms: number, why: string) => admission.wait(ms, why),
+  } as unknown as PageContext;
   const session = {
     run<T>(work: (ctx: PageContext) => Promise<T>): Promise<T> {
-      const next = queue.catch(() => {}).then(() => work(page));
+      const next = queue
+        .catch(() => {})
+        .then(() => {
+          admission = admit();
+          return work(page);
+        });
       queue = next;
       return next;
     },
@@ -41,11 +79,11 @@ function fakeProvider(pacer: Pacer) {
     setSignedIn: () => {},
     showOnScreen: () => {},
   } as unknown as SessionProvider;
-  return { provider, session, attached: () => attached };
+  return { provider, session, page, slept, attached: () => attached };
 }
 
-function context(pacer: Pacer, now: () => number) {
-  const fake = fakeProvider(pacer);
+function context(pacer: Pacer, now: () => number, waiting?: Waiting) {
+  const fake = fakeProvider(pacer, now, waiting);
   const ctx: FlowContext = { browser: fake.provider, now, signal: new AbortController().signal };
   return { ctx, ...fake };
 }
@@ -60,10 +98,13 @@ function refusal(run: () => unknown): RfError {
   throw new Error("expected a refusal");
 }
 
-/** Six loads in 40 seconds: the shape of a short research session that fills the burst cap. */
+/** A computer whose burst cap is six loads, so a short research session fills it. */
+const SIX = { burst: { loads: 6 } } as const;
+
+/** Six loads in 40 seconds: the shape of a short research session that fills that cap. */
 function fullBurst() {
   const c = clock();
-  const pacer = new Pacer({ now: c.now });
+  const pacer = new Pacer({ ...SIX, now: c.now });
   const at = [0, 8, 19, 29, 34, 40];
   const types = ["search", "search", "product", "offers", "product", "product"] as const;
   let last = 0;
@@ -157,7 +198,7 @@ describe("runWithBudget", () => {
 
   test("budget spent by a call queued ahead is seen before the flow starts", async () => {
     const c = clock();
-    const pacer = new Pacer({ now: c.now });
+    const pacer = new Pacer({ ...SIX, now: c.now });
     pacer.record("search");
     pacer.record("search");
     const { ctx, session } = context(pacer, c.now);
@@ -199,6 +240,139 @@ describe("runWithBudget", () => {
   });
 });
 
+describe("a short wait for the budget happens inside the call", () => {
+  /** The full burst, 30 s before its two oldest loads leave the window. */
+  function thirtySecondsShort() {
+    const { c, pacer } = fullBurst();
+    // Two loads fit once the second (at 8 s) is 10 minutes old: at 608 s. Now is 54 s.
+    c.advance(524_000);
+    expect(pacer.waitFor({ cart: 2 })).toBe(30_000);
+    return { c, pacer };
+  }
+
+  test("a write that is half a minute short waits for its loads, then runs", async () => {
+    const { c, pacer } = thirtySecondsShort();
+    const { ctx, attached, slept } = context(pacer, c.now, { advance: c.advance });
+    const started = c.now();
+    let roomWhenRun = -1;
+    await expect(
+      runWithBudget(ctx, { cart: 2 }, async () => {
+        roomWhenRun = pacer.headroom("cart");
+        return "moved";
+      }),
+    ).resolves.toBe("moved");
+    expect(attached()).toBe(1);
+    // One wait of exactly the shortfall (plus the timer pad), made before the flow began.
+    expect(slept).toEqual([30_050]);
+    expect(c.now() - started).toBe(30_050);
+    expect(roomWhenRun).toBe(2);
+  });
+
+  test("a call the session will not let wait is refused with the exact time, and does not run", async () => {
+    const { c, pacer } = thirtySecondsShort();
+    // This call spent most of its deadline queued behind others.
+    const limits = { deadlineAt: c.now() + 30_000 + DEADLINE_RESERVE_MS - 1 };
+    const { ctx, slept } = context(pacer, c.now, { advance: c.advance, limits });
+    let ran = false;
+    await expect(
+      runWithBudget(ctx, { cart: 2 }, async () => {
+        ran = true;
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        code: "throttled",
+        retry_after_s: 30,
+        details: { needed: 2, available: 0 },
+      },
+    });
+    expect(ran).toBe(false);
+    expect(slept).toEqual([]);
+  });
+
+  test("a cool-down is not waited out, even one that is nearly over", async () => {
+    const c = clock();
+    const pacer = new Pacer({ now: c.now });
+    pacer.coolDown("soft_challenge", 20_000);
+    const { ctx, attached, slept } = context(pacer, c.now, { advance: c.advance });
+    await expect(runWithBudget(ctx, { cart: 2 }, async () => "x")).rejects.toMatchObject({
+      payload: {
+        code: "throttled",
+        message: "this browser is cooling down after an account prompt",
+        retry_after_s: 20,
+      },
+    });
+    expect(attached()).toBe(0);
+    expect(slept).toEqual([]);
+  });
+
+  test("a need that can never fit is refused without a wait", async () => {
+    const c = clock();
+    const pacer = new Pacer({ now: c.now, burst: { loads: 3 } });
+    const { ctx, page, slept } = context(pacer, c.now, { advance: c.advance });
+    await expect(awaitBudget(ctx, page, { cart: 2, product: 2 })).rejects.toMatchObject({
+      payload: { code: "throttled", details: { needed: 4, available: 3 } },
+    });
+    expect(slept).toEqual([]);
+  });
+
+  test("awaitBudget returns at once when the loads fit", async () => {
+    const c = clock();
+    const { ctx, page, slept } = context(new Pacer({ now: c.now }), c.now, {
+      advance: c.advance,
+    });
+    await expect(awaitBudget(ctx, page, { cart: 2, product: 2 })).resolves.toBeUndefined();
+    expect(slept).toEqual([]);
+  });
+});
+
+describe("each tool call's limits reach the session", () => {
+  function recordingProvider() {
+    const runs: { maxQueue: unknown; limits: unknown }[] = [];
+    const calls: string[] = [];
+    const pacer = new Pacer();
+    const provider = {
+      session: async () => ({
+        run: async (_work: unknown, maxQueue?: number, limits?: CallLimits) => {
+          runs.push({ maxQueue, limits });
+          return { lists: [] };
+        },
+      }),
+      pacer: () => pacer,
+      setSignedIn: (value: boolean | null) => calls.push(`signed_in:${String(value)}`),
+      showOnScreen: (url: string) => calls.push(`show:${url}`),
+    } as unknown as SessionProvider;
+    return { provider, runs, calls, pacer };
+  }
+
+  test("the router ties a flow's browser work to the call's deadline and abort signal", async () => {
+    const { provider, runs } = recordingProvider();
+    const controller = new AbortController();
+    const router = createRouter(provider, () => 5_000_000);
+    const out = await router.call(
+      getTool("list_lists")!,
+      {},
+      { id: "call-1", deadline_ms: 225_000, signal: controller.signal },
+    );
+    expect(out).toEqual({ data: { lists: [] } });
+    expect(runs).toEqual([
+      { maxQueue: undefined, limits: { signal: controller.signal, deadlineAt: 5_225_000 } },
+    ]);
+  });
+
+  test("forCall passes everything else through unchanged", async () => {
+    const { provider, runs, calls, pacer } = recordingProvider();
+    const limits = { deadlineAt: 42 };
+    const scoped = forCall(provider, limits);
+    expect(scoped.pacer()).toBe(pacer);
+    scoped.setSignedIn(true);
+    scoped.showOnScreen("https://www.amazon.com/dp/B0FAKE0001");
+    expect(calls).toEqual(["signed_in:true", "show:https://www.amazon.com/dp/B0FAKE0001"]);
+    const session = await scoped.session();
+    await session.run(async () => "x", 2);
+    expect(runs).toEqual([{ maxQueue: 2, limits }]);
+  });
+});
+
 test("an offer id outlives a full burst window, so a wait for the budget does not kill it", () => {
   // Hardcoded on purpose: the lifetime must stay above the 10 minute burst window.
   expect(OFFER_TOKEN_TTL_MS).toBe(30 * 60_000);
@@ -207,14 +381,14 @@ test("an offer id outlives a full burst window, so a wait for the budget does no
 describe("this computer's caps", () => {
   test("come from the config when it has a pacing object, and are reported", () => {
     const controller = createBrowserController({
-      config: sampleConfig({ pacing: { burst: { loads: 16 }, all: { per_hour: 30 } } }),
+      config: sampleConfig({ pacing: { burst: { loads: 24 }, all: { per_hour: 45 } } }),
       paths: tmpPaths(),
       log: nullLogger(),
     });
-    expect(controller.pacer().limits.burst).toEqual({ loads: 16, windowMs: 600_000 });
-    expect(controller.pacer().limits.global).toEqual({ perHour: 30, perDay: 200 });
-    expect(controller.pacingSummary?.()).toEqual({ loads_left: 16 });
-    expect(controller.status().burst).toEqual({ cap: 16, window_s: 600, used_at: [] });
+    expect(controller.pacer().limits.burst).toEqual({ loads: 24, windowMs: 600_000 });
+    expect(controller.pacer().limits.global).toEqual({ perHour: 45, perDay: 200 });
+    expect(controller.pacingSummary?.()).toEqual({ loads_left: 24 });
+    expect(controller.status().burst).toEqual({ cap: 24, window_s: 600, used_at: [] });
   });
 
   test("are the shipped defaults without one", () => {
@@ -223,18 +397,17 @@ describe("this computer's caps", () => {
       paths: tmpPaths(),
       log: nullLogger(),
     });
-    expect(controller.pacer().limits.burst.loads).toBe(6);
-    expect(controller.pacer().limits.global).toEqual({ perHour: 15, perDay: 200 });
-    expect(controller.pacingSummary?.()).toEqual({ loads_left: 6 });
+    expect(controller.pacer().limits.burst.loads).toBe(16);
+    expect(controller.pacer().limits.global).toEqual({ perHour: 30, perDay: 200 });
+    expect(controller.pacingSummary?.()).toEqual({ loads_left: 16 });
   });
 });
 
 test("when one page type's own cap is what binds, the refusal does not claim room it lacks", () => {
-  // This computer allows 16 loads per 10 minutes and 30 per hour, but product pages keep
-  // their own 15 per hour. Fifteen product loads over 50 minutes use that up while the
-  // caps across types still have room.
+  // This computer's owner lowered product pages to 15 per hour. Fifteen product loads over
+  // 50 minutes use that up while the caps across types still have room.
   const c = clock();
-  const pacer = new Pacer({ now: c.now, burst: { loads: 16 }, global: { perHour: 30 } });
+  const pacer = new Pacer({ now: c.now, caps: { product: { perHour: 15 } } });
   for (let i = 0; i < 15; i++) {
     pacer.record("product");
     c.advance(200_000);

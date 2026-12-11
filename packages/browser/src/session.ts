@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import { RfError, type Capture, type HumanKind, type PageKind } from "@rainforest/core";
+import { Admission, type CallLimits } from "./admission.ts";
 import { attach, readScreenArea, type Attachment, type WindowBounds } from "./attach.ts";
 import type { Broker } from "./broker.ts";
 import { BrokerError } from "./broker.ts";
@@ -46,8 +47,14 @@ export interface SessionOptions {
     /** Told the size the window really has, each time one is opened. */
     onOpened?: (opened: { outerWidth: number; outerHeight: number }) => void;
   };
+  /**
+   * Told whenever a call waits for the pacing budget instead of being refused (see
+   * admission.ts). Diagnostics only: a throwing receiver is ignored.
+   */
+  onPacingWait?: (wait: { ms: number; why: string }) => void;
   log?: (line: string) => void;
   sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
 }
 
 const sameBounds = (a: WindowBounds | null, b: WindowBounds | null): boolean =>
@@ -91,6 +98,12 @@ export interface PageContext {
    * Only allowlisted fragment URLs are accepted.
    */
   fetchFragment(pathAndQuery: string, type: PageType): Promise<string>;
+  /**
+   * Wait `waitMs` for the pacing budget inside this call, when the call may (a short wait
+   * that its deadline leaves room for). Resolves false, without waiting, when it may not:
+   * the flow then refuses with the time to retry after.
+   */
+  waitForPacing(waitMs: number, why: string): Promise<boolean>;
   /** The automation tab, for typed flows. Never use it to navigate around the rails. */
   page: Page;
   guard: Guard;
@@ -144,6 +157,8 @@ export class BrowserSession {
   #idleTimer: NodeJS.Timeout | null = null;
   #lastUrl = "about:blank";
   #violation: string | null = null;
+  /** Pacing for the call that holds the browser right now. */
+  #admission: Admission | null = null;
 
   constructor(options: SessionOptions) {
     this.#options = options;
@@ -161,8 +176,14 @@ export class BrowserSession {
   /**
    * Run one unit of work with exclusive use of the browser (one page at a time).
    * `maxQueue` bounds how many calls may wait; beyond it the call fails with `busy`.
+   * `limits` are those of the tool call this work belongs to: they bound how long it may
+   * wait for the pacing budget.
    */
-  async run<T>(work: (ctx: PageContext) => Promise<T>, maxQueue = 4): Promise<T> {
+  async run<T>(
+    work: (ctx: PageContext) => Promise<T>,
+    maxQueue = 4,
+    limits: CallLimits = {},
+  ): Promise<T> {
     if (this.#queued >= maxQueue) {
       throw new RfError("busy", "this browser is busy with other calls", { retry_after_s: 15 });
     }
@@ -175,6 +196,7 @@ export class BrowserSession {
     try {
       await previous.catch(() => {});
       this.#cancelIdle();
+      this.#admission = this.#newAdmission(limits);
       const ctx = await this.#ensureAttached();
       this.#violation = null;
       let result: T;
@@ -198,10 +220,27 @@ export class BrowserSession {
       }
       return result;
     } finally {
+      this.#admission = null;
       this.#queued--;
       this.#armIdle();
       release();
     }
+  }
+
+  #newAdmission(limits: CallLimits): Admission {
+    return new Admission({
+      pacer: this.#options.pacer,
+      limits,
+      sleep: this.#sleep,
+      ...(this.#options.now ? { now: this.#options.now } : {}),
+      ...(this.#options.log ? { log: this.#options.log } : {}),
+      ...(this.#options.onPacingWait ? { onWait: this.#options.onPacingWait } : {}),
+    });
+  }
+
+  /** Pacing for the running call; a page context used outside one gets no call limits. */
+  #pacing(): Admission {
+    return (this.#admission ??= this.#newAdmission({}));
   }
 
   #seen(page: SeenPage): void {
@@ -377,6 +416,7 @@ export class BrowserSession {
       follow: (url, type) => this.#goto(page, guard, url, type, true),
       capture: (kind) => this.#capture(page, kind),
       fetchFragment: (pathAndQuery, type) => this.#fetchFragment(page, pathAndQuery, type),
+      waitForPacing: (waitMs, why) => this.#pacing().wait(waitMs, why),
     };
   }
 
@@ -410,15 +450,7 @@ export class BrowserSession {
         details: { reason: verdict.reason, rule: verdict.rule },
       });
     }
-    const plan = this.#options.pacer.plan(type);
-    if (!plan.ok) {
-      this.#options.log?.(`pacing refused a ${type} load (${plan.reason})`);
-      throw new RfError("throttled", `pacing limit reached (${plan.reason})`, {
-        retry_after_s: Math.ceil(plan.retryAfterMs / 1000),
-        details: { reason: plan.reason, page_type: type },
-      });
-    }
-    if (plan.waitMs > 0) await this.#sleep(plan.waitMs);
+    await this.#pacing().admit(type);
     guard.reset();
     this.#options.pacer.record(type);
     this.#options.onPacingChange?.();
@@ -529,14 +561,7 @@ export class BrowserSession {
         details: { reason: verdict.reason, rule: verdict.rule },
       });
     }
-    const plan = this.#options.pacer.plan(type);
-    if (!plan.ok) {
-      throw new RfError("throttled", `pacing limit reached (${plan.reason})`, {
-        retry_after_s: Math.ceil(plan.retryAfterMs / 1000),
-        details: { reason: plan.reason, page_type: type },
-      });
-    }
-    if (plan.waitMs > 0) await this.#sleep(plan.waitMs);
+    await this.#pacing().admit(type);
     this.#options.pacer.record(type);
     this.#options.onPacingChange?.();
     const result = (await page.evaluate(async (target: string) => {

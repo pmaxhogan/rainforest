@@ -1,4 +1,5 @@
 import { RfError, type ToolDef } from "@rainforest/core";
+import type { CallLimits } from "@rainforest/browser";
 import type { SessionProvider } from "../browser-controller.ts";
 import type { ToolContext, ToolOutput, ToolRouter } from "../interfaces.ts";
 import { addToCart } from "./add-to-cart.ts";
@@ -66,6 +67,23 @@ export const FLOWS: Readonly<Record<string, Flow>> = {
   get_review_summary: getReviewSummary,
 };
 
+/**
+ * The same browser, with every unit of work run through it tied to one tool call: the
+ * session then knows the call's deadline and abort signal, which bound how long the call
+ * may wait for the pacing budget.
+ */
+export function forCall(browser: SessionProvider, limits: CallLimits): SessionProvider {
+  return {
+    session: async () => {
+      const session = await browser.session();
+      return { run: (work, maxQueue) => session.run(work, maxQueue, limits) };
+    },
+    pacer: () => browser.pacer(),
+    setSignedIn: (value) => browser.setSignedIn(value),
+    showOnScreen: (url) => browser.showOnScreen(url),
+  };
+}
+
 export function createRouter(browser: SessionProvider, now: () => number = Date.now): ToolRouter {
   return {
     async call(
@@ -79,7 +97,8 @@ export function createRouter(browser: SessionProvider, now: () => number = Date.
           "unsupported",
           `"${tool.name}" is not available in this daemon version yet`,
         );
-      const data = await flow(args, { browser, now, signal: ctx.signal });
+      const limits = { signal: ctx.signal, deadlineAt: now() + ctx.deadline_ms };
+      const data = await flow(args, { browser: forCall(browser, limits), now, signal: ctx.signal });
       return { data };
     },
   };

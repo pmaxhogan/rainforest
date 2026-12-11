@@ -105,16 +105,20 @@ argument. Their descriptions say how to get the rest: raise `max_chars` where th
 Each tool names a pacing class. The daemon loads one page at a time per computer, waits a random 5
 to 11 seconds between loads, and enforces caps on every load (counted per rolling hour and per
 rolling day, persisted across restarts): one cap per class, one cap across all classes together,
-and a burst cap of 6 loads in any 10 minutes. Hitting a cap or a cool-down returns `throttled` with
+and a burst cap of 16 loads in any 10 minutes. A call that meets a cap waits inside the call when
+the wait is short: up to 60 seconds per call over all of its loads, as long as the call keeps 90
+seconds for its own work before its deadline. A longer wait, or a cool-down, returns `throttled` with
 `retry_after_s`, which is the real wait computed from the recorded load times: waiting exactly
 that long is enough, and waiting longer gains nothing. A captcha, a sign-in prompt or any other human-only page starts a 60 minute
 cool-down for the whole computer (10 minutes when Amazon itself throttles). At most 4 calls may be
 running or waiting on one computer; the fifth fails with `busy`.
 
 All of this is per computer. Amazon counts the account, and one account is often driven from two
-computers, so each computer gets only half of what a single browser was seen to tolerate and the
-two together add up. Multi-step flows check that every page load they need fits the budget, and
-return `throttled` before touching anything if it does not. The check runs when the call is made
+computers, so the caps are sized for two: each computer gets a level one computer was seen to run
+without friction, and the two together stay under the one rate that was seen to draw a checkpoint.
+Multi-step flows check that every page load they need fits the budget, and
+return `throttled` before touching anything if it does not (after the same short wait, made before
+the first load, when that is all it takes). The check runs when the call is made
 and again once the call has the browser to itself, so calls queued ahead of it cannot spend the
 budget underneath it. `retry_after_s` is then the time until all of the flow's loads fit, and
 `details` is `{ needed, available, limited_by? }`: `limited_by` names the page class whose own cap
@@ -134,20 +138,24 @@ What each tool costs in page loads:
 | the list writes                                                                    | 2 to 4                                                                   |
 | `show_on_screen`, `list_browsers`, `select_browser`, `get_status`, `get_audit_log` | 0                                                                        |
 
-With the default caps a task that needs more than 6 loads waits out the 10 minute window between
-bursts: one search plus one cart add (1 + 2 + 4 loads) is already 7.
+With the default caps a task that needs more than 16 loads waits out the 10 minute window between
+bursts: one search plus two cart adds (1 + 2 + 4 loads, then 2 + 4) is 13.
 
 | Class           | Per hour | Per day | Used by                                                                                                                                                                |
 | --------------- | -------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `search`        | 15       | 100     | `search`, `get_search_history`                                                                                                                                         |
-| `product`       | 15       | 120     | `get_product`, `get_variants`, `get_media`, `get_review_summary`, the product page of `get_buying_options` and `add_to_cart`, the Amazon source of `get_price_history` |
-| `offers`        | 15       | 100     | the all-offers fragment of `get_buying_options`                                                                                                                        |
-| `reviews`       | 15       | 120     | `get_reviews` (each "show more" expansion counts as a load)                                                                                                            |
-| `account`       | 12       | 80      | `list_orders`, `search_orders`, `get_order`, `get_invoice`, `list_subscriptions`, `get_browsing_history`                                                               |
-| `cart`          | 15       | 120     | `get_cart` and the cart write tools                                                                                                                                    |
-| `list`          | 12       | 80      | `list_lists`, `get_list` and the list write tools                                                                                                                      |
+| `search`        | 30       | 200     | `search`, `get_search_history`                                                                                                                                         |
+| `product`       | 30       | 200     | `get_product`, `get_variants`, `get_media`, `get_review_summary`, the product page of `get_buying_options` and `add_to_cart`, the Amazon source of `get_price_history` |
+| `offers`        | 30       | 200     | the all-offers fragment of `get_buying_options`                                                                                                                        |
+| `reviews`       | 30       | 200     | `get_reviews` (each "show more" expansion counts as a load)                                                                                                            |
+| `account`       | 30       | 200     | `list_orders`, `search_orders`, `get_order`, `get_invoice`, `list_subscriptions`, `get_browsing_history`                                                               |
+| `cart`          | 30       | 200     | `get_cart` and the cart write tools                                                                                                                                    |
+| `list`          | 30       | 200     | `list_lists`, `get_list` and the list write tools                                                                                                                      |
 | `price_history` | 6        | 30      | the CamelCamelCamel source of `get_price_history`                                                                                                                      |
-| all classes     | 15       | 200     | every load above together (and at most 6 in any 10 minutes)                                                                                                            |
+| all classes     | 30       | 200     | every load above together (and at most 16 in any 10 minutes)                                                                                                           |
+
+The store classes share the caps across classes: no class of its own binds below them (a per-class
+cap used to refuse a task for most of an hour while the computer still had room). Only
+`price_history`, which loads a third-party site, keeps a smaller cap of its own.
 
 `show_on_screen` has class `none`: it does not count against any budget. The hub tools have no
 class. The class in each tool's entry is the registry's hint; the code decides by the page it
@@ -157,8 +165,8 @@ cart), `get_variants` with `fetch_missing` and `get_price_history` (several sour
 above is what the code does.
 
 The owner can change the caps for one computer in that computer's `config.json` (docs/SETUP.md,
-"Pacing caps for one computer"); the defaults above do not move, and the ceilings are 20 loads per
-10 minutes, 40 per hour and 400 per day. `list_browsers` and `get_status` show the burst cap in
+"Pacing caps for one computer"); the defaults above do not move, and the ceilings are 40 loads per
+10 minutes, 90 per hour and 800 per day. `list_browsers` and `get_status` show the burst cap in
 force and what is left of it in `pacing_burst`, and the remaining budget per class in
 `pacing_budget`.
 
@@ -203,7 +211,7 @@ The full taxonomy, from `packages/core/src/errors.ts`. `needs_human` carries a `
 | Code                  | Meaning                                                                                                                                                                                                                                                                            |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `needs_human`         | Amazon showed a page only the owner can handle (sign-in, captcha, checkpoint; it is never solved). Do it by hand, then retry after the 60 minute cool-down. `details`: `cooling_down_until`, `while_opening`, `seen` (`redirect`, `landed` or `page`), `friction_path`, `evidence` |
-| `throttled`           | A pacing cap or cool-down applies, or a flow needs more page loads than fit right now; wait exactly `retry_after_s` (absent when the need exceeds a cap)                                                                                                                           |
+| `throttled`           | A pacing cap or cool-down applies, or a flow needs more page loads than fit, and a short wait inside the call could not cover it; wait exactly `retry_after_s` (absent when the need exceeds a cap)                                                                                |
 | `no_browser_online`   | No paired computer is connected                                                                                                                                                                                                                                                    |
 | `browser_offline`     | The named computer is offline, dropped mid-call, or its extension cannot be reached                                                                                                                                                                                                |
 | `busy`                | That computer already has 4 calls running or waiting; retry in about 15 seconds                                                                                                                                                                                                    |
@@ -441,8 +449,8 @@ working when the daemon restarts. The tool loads the product page (`product` cla
 all-offers fragment (`offers` class, the one fragment URL on the allowlist). When the tab still
 shows that product page from a product read in the last two minutes, the page is not loaded
 again and only the fragment counts; in turn the page this tool loads serves the product reads for
-two minutes. Both loads must fit the budget before either is made (`throttled` otherwise, with
-nothing loaded). If the fragment
+two minutes. Both loads must fit the budget before either is made (the call waits up to a minute
+for them; `throttled` otherwise, with nothing loaded). If the fragment
 cannot be loaded the parser falls back to the buy box and says so in `meta.warnings`. `condition`
 filters the offers returned. Flags are computed assuming the account has Prime. There is no
 `cursor` argument: when the result is cut (`other_sections` first, then `offers`) raise
@@ -893,12 +901,13 @@ offer cannot be added as asked the call fails with `needs_choice` and nothing is
   the cart: read it with `get_cart` before trying again, or the retry adds a second one. Every
   write tool does this for its read-back.
 - **Four page loads, all or nothing.** The flow reads the cart, loads the product page, opens its
-  offers panel and reads the cart again. If the four do not fit the pacing budget it adds nothing
+  offers panel and reads the cart again. If the four do not fit the pacing budget, and will not
+  within a minute, it adds nothing
   and fails with `throttled`; `retry_after_s` is the time until all four fit, and the message says
   so when the offer id will have expired by then (get a new one from `get_buying_options` first).
 - **`clip_coupon` is planned.** It is accepted and ignored.
 
-The flow first checks that three page loads fit the pacing budget (otherwise `throttled`). It then
+The flow first checks that its four page loads fit the pacing budget (otherwise `throttled`). It then
 reads the cart, loads the product page, then navigates from inside that page to the all-offers panel (a direct jump to the panel URL draws a challenge), re-reads the offers from that panel,
 finds the one the token was made for (by seller, condition and price), and refuses with
 `needs_choice` when it is gone (`offer_gone`), its price or seller changed (`price_changed`,

@@ -70,7 +70,9 @@ imports use explicit `.ts` extensions, no build step for tests.
   page stops the queue, starts a cool-down and returns `needs_human`.
 - Every click a write flow makes goes through `guardedClick` (`packages/daemon/src/flows/click-guard.ts`).
   `add_to_cart` never subscribes (Subscribe & Save is refused).
-- Pacing is per device; an account driven from two computers gets the sum, so keep the caps low.
+- Pacing is per device; an account driven from two computers gets the sum, so the default caps are
+  sized for two (the comment on `GLOBAL_CAPS` in `packages/browser/src/pacing.ts` has the evidence).
+  Do not raise a default without production evidence that the higher level ran clean.
 - `docs/TOOLS.md` must stay in step with the registry (`packages/core/test/docs.test.ts` pins its
   tool headings); unimplemented tools stay marked "Planned" in the one Planned row of its Status
   table and in the README Status table.

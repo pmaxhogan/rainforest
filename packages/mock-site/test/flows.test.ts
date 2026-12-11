@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { Pacer, type PageContext, type PageType } from "@rainforest/browser";
+import { Admission, Pacer, type PageContext, type PageType } from "@rainforest/browser";
 import { RfError, type Capture, type PageKind } from "@rainforest/core";
 import type { SessionProvider } from "../../daemon/src/browser-controller.ts";
 import { addToCart } from "../../daemon/src/flows/add-to-cart.ts";
@@ -36,6 +36,10 @@ function rig(pacerOptions: ConstructorParameters<typeof Pacer>[0] = {}) {
   const pacer = new Pacer({ ...pacerOptions, now: time.now });
   let current = "about:blank";
   let html = "";
+  // A wait for the pacing budget passes at once: it only moves the clock.
+  const admit = (): Admission =>
+    new Admission({ pacer, now: time.now, sleep: async (ms) => void time.advance(ms) });
+  let admission = admit();
   const load = async (type: PageType): Promise<void> => {
     const plan = pacer.plan(type);
     if (!plan.ok)
@@ -63,6 +67,7 @@ function rig(pacerOptions: ConstructorParameters<typeof Pacer>[0] = {}) {
       await load(type);
       return await c.html(pathAndQuery);
     },
+    waitForPacing: (waitMs, why) => admission.wait(waitMs, why),
     page: {
       url: () => current,
       waitForLoadState: async () => {},
@@ -72,7 +77,12 @@ function rig(pacerOptions: ConstructorParameters<typeof Pacer>[0] = {}) {
   let queue: Promise<unknown> = Promise.resolve();
   const session = {
     run<T>(work: (ctx: PageContext) => Promise<T>): Promise<T> {
-      const next = queue.catch(() => {}).then(() => work(tab));
+      const next = queue
+        .catch(() => {})
+        .then(() => {
+          admission = admit();
+          return work(tab);
+        });
       queue = next;
       return next;
     },
@@ -154,7 +164,7 @@ describe("get_buying_options page loads", () => {
   });
 
   it("is refused before any load when only one of its two loads fits", async () => {
-    const r = rig();
+    const r = rig({ burst: { loads: 6 } });
     for (let i = 0; i < 5; i++) {
       r.pacer.record("search");
       r.time.advance(8000);
@@ -169,8 +179,25 @@ describe("get_buying_options page loads", () => {
     expect(await r.hits(`/dp/${ASIN}`)).toBe(0);
   });
 
+  it("waits inside the call when both loads fit within a minute, instead of refusing", async () => {
+    const r = rig({ burst: { loads: 6 } });
+    for (let i = 0; i < 5; i++) {
+      r.pacer.record("search");
+      r.time.advance(8000);
+    }
+    // Five of six loads are used (at 0, 8, 16, 24 and 32 s). Two fit once the oldest has
+    // left the 10 minute window, at 600 s: 20 s from now.
+    r.time.advance(540_000);
+    const started = r.time.now();
+    const result = (await getBuyingOptions({ asin: ASIN }, r.ctx)) as { offers: unknown[] };
+    expect(Array.isArray(result.offers)).toBe(true);
+    expect(r.time.now() - started).toBe(20_050);
+    expect(r.loads()).toEqual({ search: 5, product: 1, offers: 1 });
+    expect(await r.hits(`/dp/${ASIN}`)).toBe(1);
+  });
+
   it("with the product page open, the one load it still needs is enough", async () => {
-    const r = rig();
+    const r = rig({ burst: { loads: 6 } });
     for (let i = 0; i < 4; i++) {
       r.pacer.record("search");
       r.time.advance(8000);
@@ -261,7 +288,7 @@ describe("add_to_cart and the pacing budget", () => {
   }
 
   it("is refused with the real wait, and nothing is loaded", async () => {
-    const r = rig();
+    const r = rig({ burst: { loads: 6 } });
     r.pacer.record("search");
     r.time.advance(8000);
     r.pacer.record("search");
@@ -280,7 +307,7 @@ describe("add_to_cart and the pacing budget", () => {
   });
 
   it("says so when the offer id will not outlive the wait", async () => {
-    const r = rig();
+    const r = rig({ burst: { loads: 6 } });
     const offer_id = await offerId(r);
     // 25 minutes later the id has 5 minutes left; a fresh burst then fills the window.
     r.time.advance(25 * 60_000);
@@ -297,7 +324,7 @@ describe("add_to_cart and the pacing budget", () => {
   });
 
   it("an offer id is still good after a full burst window", async () => {
-    const r = rig({ burst: { loads: 16 }, global: { perHour: 30 } });
+    const r = rig();
     const offer_id = await offerId(r);
     r.time.advance(11 * 60_000);
     // Past the old 10 minute lifetime: the id is accepted and the flow starts (the
