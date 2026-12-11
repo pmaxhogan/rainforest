@@ -69,6 +69,12 @@ order and tells you which one served the call in `browser`:
    back to the most recently active online computer and says so in `browser.note`.
 3. The most recently active online computer (by last input time reported in presence).
 
+In steps 2 (the fallback) and 3 a computer that is cooling down is passed over for one that is
+not, and `browser.note` says so (`"A" is cooling down; used "B" instead`). A computer you name or
+select is never passed over, and when every online computer is cooling down the most recently
+active one still gets the call, so the error carries the real `retry_after_s`. An `offer_id` only
+works on the computer that made it: after such a switch, call `get_buying_options` again.
+
 With no computer online the error is `no_browser_online`.
 
 ### Read results

@@ -1,5 +1,5 @@
 import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { CALL_DEADLINE_MS, UNTRUSTED_NOTICE } from "@rainforest/core";
+import { CALL_DEADLINE_MS, UNTRUSTED_NOTICE, type Presence } from "@rainforest/core";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AwaitCallResult, StartCallResult } from "../src/hub.ts";
 import {
@@ -238,6 +238,111 @@ describe("browser selection", () => {
     expect(await start(GRANT_A, "get_cart")).toMatchObject({
       ok: true,
       browser: { id: a.device.deviceId },
+    });
+  });
+
+  describe("a computer that is cooling down", () => {
+    const HALF_HOUR = 30 * 60_000;
+
+    /** Online, with the given presence (idle_s decides which computer is the more active). */
+    async function onlineWith(
+      name: string,
+      overrides: Partial<Presence>,
+    ): Promise<{ device: Paired; socket: Socket }> {
+      const device = await pairDevice(name);
+      const socket = await connectDevice(device, presence(overrides));
+      return { device, socket };
+    }
+
+    it("is passed over when the hub picks the computer itself, and the result says so", async () => {
+      await onlineWith("Desk Mac", { idle_s: 2, cooling_down_until: Date.now() + HALF_HOUR });
+      const b = await onlineWith("Laptop", { idle_s: 600 });
+      const started = await start(GRANT_A, "get_cart");
+      expect(started).toMatchObject({ ok: true, browser: { id: b.device.deviceId } });
+      if (!started.ok) return;
+      expect(started.browser.note).toBe('"Desk Mac" is cooling down; used "Laptop" instead');
+    });
+
+    it("the note reaches the MCP result", async () => {
+      await onlineWith("Desk Mac", { idle_s: 2, cooling_down_until: Date.now() + HALF_HOUR });
+      const b = await onlineWith("Laptop", { idle_s: 600 });
+      const { tokens } = await connectClient(key);
+      const pending = callTool(tokens.access_token, "get_cart");
+      await answerNext(b.socket, { items: [] });
+      expect(envelope(await pending)).toMatchObject({
+        ok: true,
+        browser: { name: "Laptop", note: '"Desk Mac" is cooling down; used "Laptop" instead' },
+      });
+    });
+
+    it("still gets the call when every online computer is cooling down, so the caller learns the real wait", async () => {
+      const a = await onlineWith("Desk Mac", {
+        idle_s: 2,
+        cooling_down_until: Date.now() + HALF_HOUR,
+      });
+      await onlineWith("Laptop", { idle_s: 600, cooling_down_until: Date.now() + 5 * 60_000 });
+      const started = await start(GRANT_A, "get_cart");
+      expect(started).toMatchObject({ ok: true, browser: { id: a.device.deviceId } });
+      if (!started.ok) return;
+      expect(started.browser.note).toBeUndefined();
+    });
+
+    it("is not passed over once the cool-down is over", async () => {
+      const a = await onlineWith("Desk Mac", { idle_s: 2, cooling_down_until: Date.now() - 1000 });
+      await onlineWith("Laptop", { idle_s: 600 });
+      const started = await start(GRANT_A, "get_cart");
+      expect(started).toMatchObject({ ok: true, browser: { id: a.device.deviceId } });
+      if (!started.ok) return;
+      expect(started.browser.note).toBeUndefined();
+    });
+
+    it("is not passed over when no cool-down is reported", async () => {
+      const a = await onlineWith("Desk Mac", { idle_s: 2, cooling_down_until: null });
+      await onlineWith("Laptop", { idle_s: 600 });
+      const started = await start(GRANT_A, "get_cart");
+      expect(started).toMatchObject({ ok: true, browser: { id: a.device.deviceId } });
+      if (!started.ok) return;
+      expect(started.browser.note).toBeUndefined();
+    });
+
+    it("still gets the call when the caller names it", async () => {
+      const a = await onlineWith("Desk Mac", {
+        idle_s: 2,
+        cooling_down_until: Date.now() + HALF_HOUR,
+      });
+      await onlineWith("Laptop", { idle_s: 600 });
+      const started = await start(GRANT_A, "get_cart", { browser: "Desk Mac" });
+      expect(started).toMatchObject({ ok: true, browser: { id: a.device.deviceId } });
+      if (!started.ok) return;
+      expect(started.browser.note).toBeUndefined();
+    });
+
+    it("still gets the call when it is the connection's selection", async () => {
+      const a = await onlineWith("Desk Mac", {
+        idle_s: 600,
+        cooling_down_until: Date.now() + HALF_HOUR,
+      });
+      await onlineWith("Laptop", { idle_s: 2 });
+      await hubStub().selectBrowser(GRANT_A, "Desk Mac");
+      const started = await start(GRANT_A, "get_cart");
+      expect(started).toMatchObject({ ok: true, browser: { id: a.device.deviceId } });
+      if (!started.ok) return;
+      expect(started.browser.note).toBeUndefined();
+    });
+
+    it("is passed over by the fallback for an offline selection", async () => {
+      const a = await onlineWith("Desk Mac", { idle_s: 1 });
+      await onlineWith("Laptop", { idle_s: 5, cooling_down_until: Date.now() + HALF_HOUR });
+      const c = await onlineWith("Tower", { idle_s: 500 });
+      await hubStub().selectBrowser(GRANT_A, "Desk Mac");
+      a.socket.close();
+      await a.socket.closed;
+      const started = await start(GRANT_A, "get_cart");
+      expect(started).toMatchObject({ ok: true, browser: { id: c.device.deviceId } });
+      if (!started.ok) return;
+      expect(started.browser.note).toBe(
+        'the selected browser "Desk Mac" is offline; used "Tower" instead',
+      );
     });
   });
 

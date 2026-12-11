@@ -306,6 +306,13 @@ Which computer serves a call is decided in the Hub, in this order:
    falls back to the most recently active online computer and `browser.note` says so.
 3. The most recently active online computer, ranked by last input time (reported in presence).
 
+When the Hub is the one choosing (step 3, and the fallback in step 2), it passes over a computer
+that is cooling down, since that computer would only answer `throttled`, and `browser.note` says
+so. A named or selected computer is never passed over, and if every online computer is cooling
+down the most recently active one still gets the call, so the caller learns the real wait. An
+offer id belongs to the computer that minted it: `add_to_cart` on another computer answers
+`invalid_arguments` and asks for a new `get_buying_options`.
+
 With nothing online the error is `no_browser_online`. The selection belongs to the OAuth grant, so
 two connected clients can use different computers, and it survives token refresh. Revoking a device
 deletes any selection that points at it.

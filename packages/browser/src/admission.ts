@@ -77,8 +77,10 @@ export class Admission {
         if (plan.waitMs > 0) await this.#sleep(plan.waitMs);
         return;
       }
+      // A refusal that names no wait is refused, never asked again at once.
       if (
         plan.reason !== "cooling_down" &&
+        plan.retryAfterMs > 0 &&
         (await this.wait(plan.retryAfterMs, `${type} load (${plan.reason})`))
       )
         continue;

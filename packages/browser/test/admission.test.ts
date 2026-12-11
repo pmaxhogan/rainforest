@@ -146,6 +146,22 @@ describe("admit", () => {
     expect(r.slept).toEqual([]);
   });
 
+  test("a refusal that carries no wait is a refusal: it is never retried at once", async () => {
+    // The pacer always names a wait of at least a second. If one ever did not, waiting
+    // "0 ms" and asking again would spin without ever yielding.
+    let asked = 0;
+    const stubborn = {
+      plan: () => {
+        asked++;
+        return { ok: false, reason: "hourly_cap", retryAfterMs: 0 } as const;
+      },
+    } as unknown as Pacer;
+    const admission = new Admission({ pacer: stubborn, now: () => 0, sleep: async () => {} });
+    const error = await refusal(admission.admit("search"));
+    expect(error.payload.code).toBe("throttled");
+    expect(asked).toBe(1);
+  });
+
   test("an unknown page type is refused, never waited for", async () => {
     const r = rig();
     const error = await refusal(r.admission.admit("bogus" as never));

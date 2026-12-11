@@ -651,7 +651,8 @@ export class Hub extends DurableObject<Env> {
   /**
    * Resolution order: explicit argument, then this grant's selection, then the most
    * recently active online computer. An explicitly named offline browser is an error; an
-   * offline selection falls back and says so.
+   * offline selection falls back and says so. Where the hub chooses, a computer that is
+   * cooling down is passed over (and the note says so).
    */
   #resolve(
     grantKey: string,
@@ -694,17 +695,31 @@ export class Hub extends DurableObject<Env> {
       };
     }
     const byActivity = [...online].sort((a, b) => (b.last_active ?? 0) - (a.last_active ?? 0));
+    // When the hub is the one choosing, it passes over a computer that is cooling down: that
+    // computer would only answer `throttled`, while another can do the work. A named or
+    // selected computer is never passed over. If every online computer is cooling down, the
+    // most recently active one still gets the call, so the caller learns the real wait.
+    const now = Date.now();
+    const cooling = (r: BrowserRow): boolean =>
+      typeof r.cooling_down_until === "number" && r.cooling_down_until > now;
+    const mostActive = byActivity[0]!;
+    const pick = byActivity.find((r) => !cooling(r)) ?? mostActive;
     if (selected) {
       const chosen = rows.find((r) => r.id === selected);
       if (chosen?.online) return { ok: true, row: chosen };
-      const fallback = byActivity[0]!;
       return {
         ok: true,
-        row: fallback,
-        note: `the selected browser${chosen ? ` "${chosen.name}"` : ""} is offline; used "${fallback.name}" instead`,
+        row: pick,
+        note: `the selected browser${chosen ? ` "${chosen.name}"` : ""} is offline; used "${pick.name}" instead`,
       };
     }
-    return { ok: true, row: byActivity[0]! };
+    if (pick !== mostActive)
+      return {
+        ok: true,
+        row: pick,
+        note: `"${mostActive.name}" is cooling down; used "${pick.name}" instead`,
+      };
+    return { ok: true, row: pick };
   }
 
   // ------------------------------------------------------------------ calls
