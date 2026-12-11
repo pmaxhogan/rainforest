@@ -256,14 +256,26 @@ A release is accepted only if all of these hold, checked in this order (code in
    minimum.
 4. The tarball is at most the declared size, matches the manifest's size and SHA-256, and is a
    valid archive of regular files only: no links or special entries, no absolute or `..` paths, no
-   duplicate names, a single expected top-level directory, and the required files present. Asset
-   downloads are only taken from the GitHub API host.
+   duplicate names, a single expected top-level directory, and the required files present.
 5. The new build's own `selftest` passes from the staging directory.
 
 Only then does the pointer switch. After the restart, the new version must reach the hub within 60
 seconds; if it does not, the previous version is restored and the new one is marked bad. If it
 cannot start at all, the launcher restores the previous version after three unconfirmed starts.
 The key list is an array, so a key can rotate: add the new key, release, then drop the old one.
+
+Where the files are fetched from does not change any of that. With no update token (a public
+repository) the daemon reads GitHub's ordinary release download links on `github.com`: the "latest"
+link must redirect to exactly `https://github.com/<the configured repository>/releases/download/<tag>/manifest.json`
+(no other host, port, credentials, query or fragment), and the signature and tarball are then taken
+from that same tag. If those links cannot be reached or read, it asks the GitHub REST API instead,
+where only asset URLs on the API host are used. With an update token (a private repository) it
+uses the API only, and the token is sent to the API host and nowhere else. Either way GitHub
+answers a file request with one redirect to a storage host, which is followed once, over https,
+without the token; that host is not pinned, because everything it serves is checked against the
+signed manifest and a pinned name would end updates the day GitHub moves its storage. A body is
+cut off at its allowed size while it is being read. A release that was read and failed a check is
+refused outright; the other route is never asked for a second opinion.
 
 Signing happens in CI in a separate job from the build. The build job installs dependencies
 without running their install scripts, runs only the packager, and has a read-only token and no

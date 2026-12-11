@@ -454,6 +454,12 @@ docs/SECURITY.md).
    or `rainforestd update` triggers a check of the configured repository's latest release.
 2. The release holds `manifest.json`, `manifest.sig` and `rainforestd-<version>.tgz`.
    The manifest names the version, tarball, SHA-256, size, minimum Node, creation time and commit.
+   They are fetched through GitHub's release download links on `github.com`, which do not count
+   against the REST API's hourly limit (60 requests per network address without a token, shared
+   by every computer and program behind it); a check that finds the running version's tag is one
+   request. If the links cannot be read, the REST API is used instead, and a daemon with an
+   update token (a private repository) uses the API only. The daemon's log line
+   `switched to a new version` says which route it took (`via`: `download` or `api`).
 3. The signature is verified against public keys embedded in the running build; then the version
    must be strictly newer, not marked bad, and runnable on this Node; then the tarball must match
    the manifest's size and hash and unpack to only regular files under one top-level directory.

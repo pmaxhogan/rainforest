@@ -6,9 +6,9 @@ import { describe, expect, test } from "vitest";
 import { parseConfig } from "../src/config.ts";
 import { guardPendingUpdate, MAX_PENDING_BOOTS } from "../src/launcher.ts";
 import { readCurrent, readState, writeCurrent, writeState } from "../src/layout.ts";
-import { nullLogger } from "../src/log.ts";
+import { nullLogger, type Logger } from "../src/log.ts";
 import { versionDir } from "../src/paths.ts";
-import { createUpdater, HEALTH_WINDOW_MS } from "../src/updater/index.ts";
+import { createUpdater, HEALTH_WINDOW_MS, releaseTagOf } from "../src/updater/index.ts";
 import {
   UpdateRejected,
   checkUpgrade,
@@ -81,6 +81,9 @@ function githubFetch(
 ): typeof fetch {
   return (async (input: unknown) => {
     const url = String(input);
+    // These tests are about the API path: the download links answer "unavailable", so
+    // every check here goes through the fallback. The links have their own tests below.
+    if (new URL(url).hostname === "github.com") return new Response("no", { status: 503 });
     if (url.endsWith("/releases/latest")) {
       if (!rel) return new Response("not found", { status: 404 });
       const asset = (name: string, body: Buffer) => ({
@@ -127,16 +130,18 @@ function setup(current = "0.1.5") {
     version = current,
     overrides: Record<string, Buffer> = {},
     execReply?: () => { code: number },
+    fetchFn?: typeof fetch,
+    log: Logger = nullLogger(),
   ) =>
     createUpdater({
       config,
       paths,
-      log: nullLogger(),
+      log,
       exec: execReply ? fakeExec(execReply).exec : exec.exec,
       version,
       requestRestart: (reason) => restarts.push(reason),
       isHealthy: () => healthy,
-      fetchFn: githubFetch(rel, overrides),
+      fetchFn: fetchFn ?? githubFetch(rel, overrides),
       publicKeys: [PUBLIC],
       nodeVersion: "v26.0.0",
       now: () => clock,
@@ -258,6 +263,7 @@ describe("updater", () => {
       from: "0.1.5",
       to: "0.1.9",
       restart_required: true,
+      via: "api",
     });
     expect(readCurrent(s.paths)).toBe("0.1.9");
     expect(readFileSync(join(versionDir(s.paths, "0.1.9"), "VERSION"), "utf8")).toBe("0.1.9");
@@ -274,14 +280,17 @@ describe("updater", () => {
     expect(await s.make(null).checkNow("manual")).toEqual({
       status: "up_to_date",
       version: "0.1.5",
+      via: "api",
     });
     expect(await s.make(release("0.1.5")).checkNow("manual")).toEqual({
       status: "up_to_date",
       version: "0.1.5",
+      via: "api",
     });
     expect(await s.make(release("0.1.4")).checkNow("manual")).toEqual({
       status: "up_to_date",
       version: "0.1.5",
+      via: "api",
     });
     expect(readCurrent(s.paths)).toBe("0.1.5");
   });
@@ -367,6 +376,464 @@ describe("updater", () => {
       pending: { version: "0.2.0", previous: "0.1.9", since: 1, boots: 0 },
     });
     expect(s.make(null, "0.1.9").confirmOrRollback()).toBe("none");
+  });
+});
+
+// ---- the download links: how a release is read when no token is configured
+
+const REPO_WEB = "https://github.com/example/rainforest";
+/** Stands in for the storage host GitHub redirects a download to. */
+const STORAGE = "https://storage.example.net";
+
+function redirectTo(location: string): Response {
+  return new Response(null, { status: 302, headers: { location } });
+}
+
+interface DownloadFetchOptions {
+  overrides?: Record<string, Buffer>;
+  /** Answers api.github.com. Left out, the API answers as it does when rate limited. */
+  api?: typeof fetch;
+  /** Looked at first: return a Response (or throw) to stand in for the real answer. */
+  intercept?: (url: string) => Response | undefined;
+}
+
+/**
+ * GitHub as the download links see it: github.com answers with redirects only and the
+ * bytes come from a storage host. Every request is recorded with its authorization header.
+ */
+function downloadFetch(
+  rel: ReturnType<typeof release> | null,
+  options: DownloadFetchOptions = {},
+): { fetchFn: typeof fetch; seen: { url: string; authorization: string | null }[] } {
+  const seen: { url: string; authorization: string | null }[] = [];
+  const body = (name: string): Buffer | null => {
+    if (!rel) return null;
+    if (name === "manifest.json") return options.overrides?.["manifest.json"] ?? rel.manifest;
+    if (name === "manifest.sig") return Buffer.from(rel.signature);
+    if (name === `rainforestd-${rel.version}.tgz`) return options.overrides?.tgz ?? rel.tgz;
+    return null;
+  };
+  const fetchFn = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    seen.push({ url, authorization: new Headers(init?.headers).get("authorization") });
+    const custom = options.intercept?.(url);
+    if (custom) return custom;
+    const { hostname, pathname } = new URL(url);
+    if (hostname === "api.github.com") {
+      if (options.api) return options.api(input as string, init);
+      return new Response("rate limit exceeded", { status: 403 });
+    }
+    if (hostname === "github.com") {
+      if (!rel) return new Response("not found", { status: 404 });
+      if (url === `${REPO_WEB}/releases/latest/download/manifest.json`)
+        return redirectTo(`${REPO_WEB}/releases/download/v${rel.version}/manifest.json`);
+      const prefix = `/example/rainforest/releases/download/v${rel.version}/`;
+      const name = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : "";
+      if (body(name)) return redirectTo(`${STORAGE}/blob/${name}?key=abc`);
+      return new Response("not found", { status: 404 });
+    }
+    if (url.startsWith(`${STORAGE}/blob/`)) {
+      const bytes = body(pathname.slice("/blob/".length));
+      if (bytes) return new Response(new Uint8Array(bytes));
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  return { fetchFn, seen };
+}
+
+const hostsOf = (seen: { url: string }[]): string[] => seen.map((s) => new URL(s.url).hostname);
+
+function recordingLogger(): { log: Logger; lines: { level: string; msg: string; text: string }[] } {
+  const lines: { level: string; msg: string; text: string }[] = [];
+  const at =
+    (level: string) =>
+    (msg: string, fields?: Record<string, unknown>): void => {
+      lines.push({ level, msg, text: JSON.stringify(fields ?? {}) });
+    };
+  const log: Logger = {
+    debug: at("debug"),
+    info: at("info"),
+    warn: at("warn"),
+    error: at("error"),
+    child: () => log,
+  };
+  return { log, lines };
+}
+
+describe("release download links", () => {
+  test("a newer release is read from the download links; the API is never asked", async () => {
+    const s = setup();
+    const rel = release("0.1.9");
+    const web = downloadFetch(rel);
+    const recorded = recordingLogger();
+    const outcome = await s
+      .make(rel, "0.1.5", {}, undefined, web.fetchFn, recorded.log)
+      .checkNow("schedule");
+    expect(outcome).toEqual({
+      status: "updated",
+      from: "0.1.5",
+      to: "0.1.9",
+      restart_required: true,
+      via: "download",
+    });
+    expect(readCurrent(s.paths)).toBe("0.1.9");
+    // The whole conversation, in order: github.com redirects, the storage host answers.
+    expect(web.seen.map((r) => r.url)).toEqual([
+      "https://github.com/example/rainforest/releases/latest/download/manifest.json",
+      "https://github.com/example/rainforest/releases/download/v0.1.9/manifest.json",
+      "https://storage.example.net/blob/manifest.json?key=abc",
+      "https://github.com/example/rainforest/releases/download/v0.1.9/manifest.sig",
+      "https://storage.example.net/blob/manifest.sig?key=abc",
+      "https://github.com/example/rainforest/releases/download/v0.1.9/rainforestd-0.1.9.tgz",
+      "https://storage.example.net/blob/rainforestd-0.1.9.tgz?key=abc",
+    ]);
+    expect(hostsOf(web.seen)).not.toContain("api.github.com");
+    expect(web.seen.every((r) => r.authorization === null)).toBe(true);
+    // The line a live check is read for: only this path writes via "download".
+    expect(recorded.lines).toContainEqual(
+      expect.objectContaining({
+        level: "info",
+        msg: "switched to a new version",
+        text: expect.stringContaining('"via":"download"'),
+      }),
+    );
+  });
+
+  test("the running version's tag ends the check after one request", async () => {
+    const s = setup("0.1.9");
+    const rel = release("0.1.9");
+    const web = downloadFetch(rel);
+    const outcome = await s.make(rel, "0.1.9", {}, undefined, web.fetchFn).checkNow("schedule");
+    expect(outcome).toEqual({ status: "up_to_date", version: "0.1.9", via: "download" });
+    expect(web.seen.map((r) => r.url)).toEqual([
+      "https://github.com/example/rainforest/releases/latest/download/manifest.json",
+    ]);
+  });
+
+  test("an older release is read, found not newer and nothing is downloaded or asked of the API", async () => {
+    const s = setup();
+    const rel = release("0.1.4");
+    const web = downloadFetch(rel);
+    const outcome = await s.make(rel, "0.1.5", {}, undefined, web.fetchFn).checkNow("schedule");
+    expect(outcome).toEqual({ status: "up_to_date", version: "0.1.5", via: "download" });
+    expect(web.seen.some((r) => r.url.endsWith(".tgz"))).toBe(false);
+    expect(hostsOf(web.seen)).not.toContain("api.github.com");
+    expect(readCurrent(s.paths)).toBe("0.1.5");
+  });
+
+  describe("falls back to the API when the links cannot be read", () => {
+    const LATEST = `${REPO_WEB}/releases/latest/download/manifest.json`;
+    const cases: [string, (url: string) => Response | undefined][] = [
+      [
+        "the request to github.com fails outright",
+        (url) => {
+          if (new URL(url).hostname === "github.com") throw new TypeError("fetch failed");
+          return undefined;
+        },
+      ],
+      [
+        "github.com answers without a redirect",
+        (url) => (url === LATEST ? new Response("<html>", { status: 200 }) : undefined),
+      ],
+      [
+        "github.com answers with a server error",
+        (url) => (url === LATEST ? new Response("oops", { status: 502 }) : undefined),
+      ],
+      [
+        "github.com says there is no such release",
+        (url) => (url === LATEST ? new Response("not found", { status: 404 }) : undefined),
+      ],
+      [
+        "the redirect leaves github.com",
+        (url) =>
+          url === LATEST
+            ? redirectTo(
+                "https://github.example.net/example/rainforest/releases/download/v0.1.9/manifest.json",
+              )
+            : undefined,
+      ],
+      [
+        "the redirect names another repository",
+        (url) =>
+          url === LATEST
+            ? redirectTo("https://github.com/other/project/releases/download/v0.1.9/manifest.json")
+            : undefined,
+      ],
+      [
+        "the storage host fails while the signature is read",
+        (url) =>
+          url === `${STORAGE}/blob/manifest.sig?key=abc`
+            ? new Response("oops", { status: 500 })
+            : undefined,
+      ],
+      [
+        "the connection drops while the tarball is read",
+        (url) => {
+          if (url === `${STORAGE}/blob/rainforestd-0.1.9.tgz?key=abc`)
+            throw new TypeError("terminated");
+          return undefined;
+        },
+      ],
+      [
+        "the storage redirect is not https",
+        (url) =>
+          url === `${REPO_WEB}/releases/download/v0.1.9/manifest.json`
+            ? redirectTo("http://storage.example.net/blob/manifest.json")
+            : undefined,
+      ],
+    ];
+    expect(cases).toHaveLength(9);
+    for (const [name, intercept] of cases) {
+      test(name, async () => {
+        const s = setup();
+        const rel = release("0.1.9");
+        const web = downloadFetch(rel, { intercept, api: githubFetch(rel) });
+        const recorded = recordingLogger();
+        const outcome = await s
+          .make(rel, "0.1.5", {}, undefined, web.fetchFn, recorded.log)
+          .checkNow("schedule");
+        expect(outcome).toEqual({
+          status: "updated",
+          from: "0.1.5",
+          to: "0.1.9",
+          restart_required: true,
+          via: "api",
+        });
+        expect(readCurrent(s.paths)).toBe("0.1.9");
+        expect(hostsOf(web.seen)[0]).toBe("github.com");
+        expect(hostsOf(web.seen)).toContain("api.github.com");
+        expect(recorded.lines.filter((l) => l.level === "warn").map((l) => l.msg)).toEqual([
+          "release download links failed; using the API",
+        ]);
+      });
+    }
+  });
+
+  test("with no release anywhere the answer is up to date, not a failure", async () => {
+    const s = setup();
+    const web = downloadFetch(null, { api: githubFetch(null) });
+    const outcome = await s.make(null, "0.1.5", {}, undefined, web.fetchFn).checkNow("schedule");
+    expect(outcome).toEqual({ status: "up_to_date", version: "0.1.5", via: "api" });
+  });
+
+  test("a release that fails verification is refused: the API is not asked for a second opinion", async () => {
+    const good = release("0.1.9");
+    const foreign = release("0.1.9", tarball("0.1.9"), other.privateKey);
+    const flipped = Buffer.from(good.tgz);
+    flipped[100] = flipped[100]! ^ 0xff;
+    const attempts: [string, ReturnType<typeof downloadFetch>][] = [
+      ["a foreign signature", downloadFetch(foreign, { api: githubFetch(good) })],
+      [
+        "a tampered tarball",
+        downloadFetch(good, { overrides: { tgz: flipped }, api: githubFetch(good) }),
+      ],
+    ];
+    for (const [name, web] of attempts) {
+      const s = setup();
+      const outcome = await s.make(good, "0.1.5", {}, undefined, web.fetchFn).checkNow("schedule");
+      expect(outcome.status, name).toBe("failed");
+      expect(hostsOf(web.seen), name).not.toContain("api.github.com");
+      expect(readCurrent(s.paths), name).toBe("0.1.5");
+      expect(existsSync(versionDir(s.paths, "0.1.9")), name).toBe(false);
+    }
+  });
+
+  test("a failing selftest is final too: one attempt, the version marked bad, no API", async () => {
+    const s = setup();
+    const rel = release("0.1.9");
+    const web = downloadFetch(rel, { api: githubFetch(rel) });
+    const exec = fakeExec(() => ({ code: 1 }));
+    const updater = createUpdater({
+      config,
+      paths: s.paths,
+      log: nullLogger(),
+      exec: exec.exec,
+      version: "0.1.5",
+      requestRestart: () => {},
+      isHealthy: () => false,
+      fetchFn: web.fetchFn,
+      publicKeys: [PUBLIC],
+      nodeVersion: "v26.0.0",
+    });
+    expect((await updater.checkNow("schedule")).status).toBe("failed");
+    expect(exec.calls.filter((c) => c.args.includes("selftest"))).toHaveLength(1);
+    expect(hostsOf(web.seen)).not.toContain("api.github.com");
+    expect(Object.keys(readState(s.paths).bad_versions)).toEqual(["0.1.9"]);
+    expect(readCurrent(s.paths)).toBe("0.1.5");
+  });
+
+  test("something going wrong on this computer is not a reason to ask the API", async () => {
+    const s = setup();
+    const rel = release("0.1.9");
+    const web = downloadFetch(rel, { api: githubFetch(rel) });
+    const updater = createUpdater({
+      config,
+      paths: s.paths,
+      log: nullLogger(),
+      exec: async () => {
+        throw new Error("spawn failed");
+      },
+      version: "0.1.5",
+      requestRestart: () => {},
+      isHealthy: () => false,
+      fetchFn: web.fetchFn,
+      publicKeys: [PUBLIC],
+      nodeVersion: "v26.0.0",
+    });
+    expect(await updater.checkNow("schedule")).toEqual({
+      status: "failed",
+      reason: "update check failed",
+    });
+    expect(hostsOf(web.seen)).not.toContain("api.github.com");
+    expect(readCurrent(s.paths)).toBe("0.1.5");
+  });
+
+  test("when both routes fail, the reason given is the API's own, worded as it always was", async () => {
+    const rel = release("0.1.9");
+    const api = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/manifest.json")) return new Response("oops", { status: 500 });
+      return githubFetch(rel)(input as string, init);
+    }) as typeof fetch;
+    const web = downloadFetch(rel, {
+      api,
+      intercept: (url) =>
+        new URL(url).hostname === "github.com" ? new Response("no", { status: 503 }) : undefined,
+    });
+    expect(
+      await setup().make(rel, "0.1.5", {}, undefined, web.fetchFn).checkNow("schedule"),
+    ).toEqual({ status: "failed", reason: "download_failed: manifest.json: HTTP 500" });
+  });
+
+  test("a body is cut off at the allowed size while it is read, and one that declares more is not read at all", async () => {
+    const rel = release("0.1.9");
+    const endless = (pulls: { n: number }, headers?: Record<string, string>): Response =>
+      new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              pulls.n++;
+              controller.enqueue(new Uint8Array(1024));
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        headers ? { headers } : undefined,
+      );
+    const manifestBlob = `${STORAGE}/blob/manifest.json?key=abc`;
+
+    const streamed = { n: 0 };
+    const first = downloadFetch(rel, {
+      intercept: (url) => (url === manifestBlob ? endless(streamed) : undefined),
+    });
+    const recorded = recordingLogger();
+    const outcome = await setup()
+      .make(rel, "0.1.5", {}, undefined, first.fetchFn, recorded.log)
+      .checkNow("schedule");
+    // The API is "rate limited" in this fake, so the check as a whole fails.
+    expect(outcome.status).toBe("failed");
+    // A manifest may be 4096 bytes: five 1 KiB chunks cross it. A little slack for the
+    // stream's own read-ahead, but nothing like an unbounded read.
+    expect(streamed.n).toBeGreaterThanOrEqual(5);
+    expect(streamed.n).toBeLessThanOrEqual(8);
+    expect(recorded.lines.find((l) => l.level === "warn")?.text).toContain("too_large");
+
+    const declared = { n: 0 };
+    const second = downloadFetch(rel, {
+      intercept: (url) =>
+        url === manifestBlob ? endless(declared, { "content-length": "5000" }) : undefined,
+    });
+    expect(
+      (await setup().make(rel, "0.1.5", {}, undefined, second.fetchFn).checkNow("schedule")).status,
+    ).toBe("failed");
+    expect(declared.n).toBe(0);
+  });
+
+  test("with a token only the API is asked, and the token goes to the API host alone", async () => {
+    const s = setup();
+    const rel = release("0.1.9");
+    writeFileSync(
+      s.paths.secretsFile,
+      JSON.stringify({ extension_token: "e".repeat(32), update_token: "read-only-test-value" }),
+    );
+    const assetUrl = (name: string): string =>
+      `https://api.github.com/repos/example/rainforest/releases/assets/${name}`;
+    const names = ["manifest.json", "manifest.sig", `rainforestd-${rel.version}.tgz`];
+    const sizes = [rel.manifest.length, Buffer.from(rel.signature).length, rel.tgz.length];
+    const api = (async (input: unknown) => {
+      const url = String(input);
+      if (url === "https://api.github.com/repos/example/rainforest/releases/latest")
+        return Response.json({
+          assets: names.map((name, i) => ({ name, url: assetUrl(name), size: sizes[i] })),
+        });
+      const name = names.find((n) => url === assetUrl(n));
+      return name
+        ? redirectTo(`${STORAGE}/blob/${name}?key=abc`)
+        : new Response("", { status: 404 });
+    }) as typeof fetch;
+    const web = downloadFetch(rel, { api });
+    const outcome = await s.make(rel, "0.1.5", {}, undefined, web.fetchFn).checkNow("schedule");
+    expect(outcome).toMatchObject({ status: "updated", to: "0.1.9", via: "api" });
+    expect([...new Set(hostsOf(web.seen))].sort()).toEqual([
+      "api.github.com",
+      "storage.example.net",
+    ]);
+    for (const request of web.seen) {
+      const expected =
+        new URL(request.url).hostname === "api.github.com" ? "Bearer read-only-test-value" : null;
+      expect(request.authorization, request.url).toBe(expected);
+    }
+  });
+});
+
+describe("releaseTagOf: where a latest-release redirect may point", () => {
+  const REPO = "example/rainforest";
+  test("accepts only the release download path of this repository on github.com", () => {
+    const accepted: [string, string][] = [
+      ["https://github.com/example/rainforest/releases/download/v0.1.9/manifest.json", "v0.1.9"],
+      ["/example/rainforest/releases/download/v0.1.9/manifest.json", "v0.1.9"],
+      ["https://github.com/Example/Rainforest/releases/download/v12.0.3/manifest.json", "v12.0.3"],
+      [
+        "https://github.com/example/rainforest/releases/download/0.2.0-rc.1/manifest.json",
+        "0.2.0-rc.1",
+      ],
+    ];
+    expect(accepted).toHaveLength(4);
+    for (const [location, tag] of accepted)
+      expect(releaseTagOf(REPO, location), location).toBe(tag);
+  });
+
+  test("refuses everything else", () => {
+    const refused: (string | null)[] = [
+      null,
+      "",
+      "not a url",
+      "http://github.com/example/rainforest/releases/download/v0.1.9/manifest.json",
+      "https://github.com.example.net/example/rainforest/releases/download/v0.1.9/manifest.json",
+      "https://www.github.com/example/rainforest/releases/download/v0.1.9/manifest.json",
+      "https://storage.example.net/example/rainforest/releases/download/v0.1.9/manifest.json",
+      "https://user@github.com/example/rainforest/releases/download/v0.1.9/manifest.json",
+      "https://user:pw@github.com/example/rainforest/releases/download/v0.1.9/manifest.json",
+      "https://github.com:8443/example/rainforest/releases/download/v0.1.9/manifest.json",
+      "https://github.com/other/project/releases/download/v0.1.9/manifest.json",
+      "https://github.com/example/rainforest-fork/releases/download/v0.1.9/manifest.json",
+      "https://github.com/example/rainforest/releases/download/v0.1.9/other.json",
+      "https://github.com/example/rainforest/releases/download/v0.1.9/x/manifest.json",
+      "https://github.com/example/rainforest/releases/download//manifest.json",
+      "https://github.com/example/rainforest/releases/download/v0.1.9/manifest.json?next=1",
+      "https://github.com/example/rainforest/releases/download/v0.1.9/manifest.json#top",
+      "https://github.com/example/rainforest/releases/download/v0.1.9/../../../x/manifest.json",
+      "https://github.com/example/rainforest/releases/download/v0%2E1/manifest.json",
+      "https://github.com/example/rainforest/releases/download/" +
+        "v".repeat(65) +
+        "/manifest.json",
+      "https://github.com/example/rainforest/releases/tag/v0.1.9",
+      "https://github.com/example/rainforest/releases/latest/download/manifest.json",
+      "https://github.com/login?return_to=%2Fexample%2Frainforest",
+    ];
+    expect(refused).toHaveLength(23);
+    for (const location of refused)
+      expect(releaseTagOf(REPO, location), String(location)).toBeNull();
   });
 });
 

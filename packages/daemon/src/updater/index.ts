@@ -2,7 +2,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync, existsSync } from "node:f
 import { dirname, join } from "node:path";
 import type { DaemonConfig } from "../config.ts";
 import type { Exec } from "../exec.ts";
-import type { UpdateOutcome, Updater, UpdateTrigger } from "../interfaces.ts";
+import type { ReleaseVia, UpdateOutcome, Updater, UpdateTrigger } from "../interfaces.ts";
 import { readCurrent, readState, writeCurrent, writeState, markVersionBad } from "../layout.ts";
 import type { Logger } from "../log.ts";
 import { versionDir, type AppPaths } from "../paths.ts";
@@ -26,6 +26,18 @@ import {
  *   pointer -> restart. After the restart the new version must report healthy within
  *   HEALTH_WINDOW_MS, otherwise the previous version is restored and the new one is
  *   marked bad. The launcher covers the case where the new version cannot even start.
+ *
+ * Where the bytes come from, and nothing else, depends on the configuration:
+ *
+ *   - no update token (a public repository): GitHub's ordinary release download links on
+ *     github.com. They are not counted against the REST API's hourly limit, which is 60
+ *     requests per network address without a token and is shared by every computer and
+ *     every other program behind that address. If the links cannot be read, the API is
+ *     tried instead, so one of two independent routes has to work.
+ *   - an update token (a private repository): the REST API only, as the links answer 404.
+ *
+ * Verification is the same on both routes, and a release that fails it is refused
+ * outright: the other route is never asked for a second opinion.
  */
 
 export const HEALTH_WINDOW_MS = 60_000;
@@ -54,6 +66,88 @@ interface ReleaseAsset {
   name: string;
   url: string;
   size: number;
+}
+
+/** One place a release can be read from. */
+interface ReleaseSource {
+  via: ReleaseVia;
+  /** The release's tag, when the source learns it before anything is downloaded. */
+  tag?: string;
+  /** The bytes of one release file; null when the release has no such file. */
+  read(name: string, maxBytes: number): Promise<Uint8Array | null>;
+}
+
+/** One line about an error, for a log: a refusal's code and text, else the message. */
+function reasonOf(error: unknown): string {
+  return error instanceof UpdateRejected
+    ? `${error.code}: ${error.message}`
+    : String((error as Error)?.message ?? error).slice(0, 200);
+}
+
+/** A source could not be read. Says nothing about the release itself. */
+class SourceFailed extends Error {
+  /** What the read threw, unchanged. */
+  readonly original: unknown;
+  constructor(original: unknown) {
+    super(reasonOf(original));
+    this.name = "SourceFailed";
+    this.original = original;
+  }
+}
+
+const WEB_ORIGIN = "https://github.com";
+const RELEASE_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const PLAIN_HEADERS = { accept: "application/octet-stream", "user-agent": "rainforestd-updater" };
+
+/**
+ * The tag a "latest release" download link redirects to, or null. Only one shape is
+ * accepted: https://github.com/<this repository>/releases/download/<tag>/manifest.json,
+ * with no port, credentials, query or fragment. Anything else, including a missing
+ * header, is null and the caller treats the links as unreadable.
+ */
+export function releaseTagOf(repo: string, location: string | null): string | null {
+  if (typeof location !== "string" || location === "") return null;
+  let url: URL;
+  try {
+    url = new URL(location, `${WEB_ORIGIN}/`);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.hostname !== "github.com" || url.port !== "") return null;
+  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "")
+    return null;
+  const prefix = `/${repo}/releases/download/`;
+  if (url.pathname.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return null;
+  const rest = url.pathname.slice(prefix.length).split("/");
+  if (rest.length !== 2 || rest[1] !== "manifest.json") return null;
+  const tag = rest[0]!;
+  return RELEASE_TAG.test(tag) ? tag : null;
+}
+
+/** Read a response body, giving up as soon as it is larger than allowed. */
+async function readCapped(response: Response, name: string, maxBytes: number): Promise<Uint8Array> {
+  const tooLarge = (): UpdateRejected =>
+    new UpdateRejected("too_large", `${name} is larger than allowed`);
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  return new Uint8Array(Buffer.concat(chunks, total));
 }
 
 function timer(fn: () => void, ms: number): { cancel(): void } {
@@ -85,38 +179,44 @@ export function createUpdater(
     };
   };
 
-  const download = async (asset: ReleaseAsset, maxBytes: number): Promise<Uint8Array> => {
-    if (asset.size > maxBytes)
-      throw new UpdateRejected("too_large", `${asset.name} is larger than allowed`);
-    // The token goes to the API host only. The API answers with a redirect to a storage
-    // host; that hop is followed by hand, once, over https and without the token.
-    let response = await fetchFn(asset.url, {
-      headers: headers("application/octet-stream"),
-      redirect: "manual",
-    });
+  /**
+   * Fetch one file. The first request goes to GitHub (the API host with the token, or
+   * github.com with none) and answers with a redirect to a storage host; that hop is
+   * followed by hand, once, over https and never with the token. The storage host is
+   * not pinned: what it serves is checked against the signed manifest, and a pinned name
+   * would stop every update the day GitHub moves its storage.
+   */
+  const fetchFile = async (
+    name: string,
+    url: string,
+    first: Record<string, string>,
+  ): Promise<Response> => {
+    let response = await fetchFn(url, { headers: first, redirect: "manual" });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => {});
       const parse = (): URL | null => {
         try {
-          return location ? new URL(location, asset.url) : null;
+          return location ? new URL(location, url) : null;
         } catch {
           return null;
         }
       };
       const next = parse();
       if (!next || next.protocol !== "https:")
-        throw new UpdateRejected("download_failed", `${asset.name}: bad redirect`);
-      response = await fetchFn(next.toString(), {
-        headers: { accept: "application/octet-stream", "user-agent": "rainforestd-updater" },
-        redirect: "error",
-      });
+        throw new UpdateRejected("download_failed", `${name}: bad redirect`);
+      response = await fetchFn(next.toString(), { headers: PLAIN_HEADERS, redirect: "error" });
     }
+    return response;
+  };
+
+  const download = async (asset: ReleaseAsset, maxBytes: number): Promise<Uint8Array> => {
+    if (asset.size > maxBytes)
+      throw new UpdateRejected("too_large", `${asset.name} is larger than allowed`);
+    const response = await fetchFile(asset.name, asset.url, headers("application/octet-stream"));
     if (!response.ok)
       throw new UpdateRejected("download_failed", `${asset.name}: HTTP ${response.status}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.length > maxBytes)
-      throw new UpdateRejected("too_large", `${asset.name} is larger than allowed`);
-    return bytes;
+    return readCapped(response, asset.name, maxBytes);
   };
 
   const latestAssets = async (): Promise<Map<string, ReleaseAsset> | null> => {
@@ -143,6 +243,55 @@ export function createUpdater(
     return assets;
   };
 
+  const fromApi = async (): Promise<ReleaseSource | null> => {
+    const assets = await latestAssets();
+    if (!assets) return null;
+    return {
+      via: "api",
+      read: async (name, maxBytes) => {
+        const asset = assets.get(name);
+        return asset ? download(asset, maxBytes) : null;
+      },
+    };
+  };
+
+  /** The download links. Null: github.com says there is no release to be seen there. */
+  const fromDownloadLinks = async (): Promise<ReleaseSource | null> => {
+    const repo = deps.config.update.repo;
+    const latest = `${WEB_ORIGIN}/${repo}/releases/latest/download/manifest.json`;
+    const response = await fetchFn(latest, { headers: PLAIN_HEADERS, redirect: "manual" });
+    await response.body?.cancel().catch(() => {});
+    if (response.status === 404) return null;
+    const tag =
+      response.status >= 300 && response.status < 400
+        ? releaseTagOf(repo, response.headers.get("location"))
+        : null;
+    if (!tag)
+      throw new UpdateRejected(
+        "list_failed",
+        `release lookup failed: unexpected answer (HTTP ${response.status})`,
+      );
+    // Every file comes from the one release the redirect named, so a release published
+    // between two requests cannot mix its files with the previous one's.
+    return {
+      via: "download",
+      tag,
+      read: async (name, maxBytes) => {
+        const url = `${WEB_ORIGIN}/${repo}/releases/download/${tag}/${encodeURIComponent(name)}`;
+        const file = await fetchFile(name, url, PLAIN_HEADERS);
+        if (file.status === 404) {
+          await file.body?.cancel().catch(() => {});
+          return null;
+        }
+        if (!file.ok) {
+          await file.body?.cancel().catch(() => {});
+          throw new UpdateRejected("download_failed", `${name}: HTTP ${file.status}`);
+        }
+        return readCapped(file, name, maxBytes);
+      },
+    };
+  };
+
   const stage = (manifest: Manifest, tarball: Uint8Array): string => {
     const files = readReleaseTarball(tarball, `rainforestd-${manifest.version}`);
     const version = files.find((f) => f.path === "VERSION");
@@ -159,17 +308,34 @@ export function createUpdater(
     return staging;
   };
 
-  const apply = async (trigger: UpdateTrigger): Promise<UpdateOutcome> => {
-    if (!deps.config.update.enabled && trigger !== "manual") return { status: "disabled" };
-    const assets = await latestAssets();
-    if (!assets) return { status: "up_to_date", version: deps.version };
-    const manifestAsset = assets.get("manifest.json");
-    const signatureAsset = assets.get("manifest.sig");
-    if (!manifestAsset || !signatureAsset) return { status: "up_to_date", version: deps.version };
-    const manifestBytes = await download(manifestAsset, MAX_MANIFEST_BYTES);
-    const signature = Buffer.from(await download(signatureAsset, MAX_SIGNATURE_BYTES)).toString(
-      "utf8",
-    );
+  /**
+   * Everything after "where from": identical for both sources. A failure to READ from the
+   * source surfaces as SourceFailed; anything the release itself gets wrong (signature,
+   * version, size, hash, archive, selftest) surfaces as it always did.
+   */
+  const applyFrom = async (
+    source: ReleaseSource,
+    trigger: UpdateTrigger,
+  ): Promise<UpdateOutcome> => {
+    const upToDate: UpdateOutcome = {
+      status: "up_to_date",
+      version: deps.version,
+      via: source.via,
+    };
+    // Nothing to do, known from the tag alone. Only ever a reason to do nothing: what
+    // gets installed is decided by the signed manifest below, never by a tag.
+    if (source.tag === `v${deps.version}`) return upToDate;
+    const read = async (name: string, maxBytes: number): Promise<Uint8Array | null> => {
+      try {
+        return await source.read(name, maxBytes);
+      } catch (error) {
+        throw new SourceFailed(error);
+      }
+    };
+    const manifestBytes = await read("manifest.json", MAX_MANIFEST_BYTES);
+    const signatureBytes = manifestBytes ? await read("manifest.sig", MAX_SIGNATURE_BYTES) : null;
+    if (!manifestBytes || !signatureBytes) return upToDate;
+    const signature = Buffer.from(signatureBytes).toString("utf8");
     const manifest = verifyManifest(manifestBytes, signature, keys);
     const state = readState(deps.paths);
     try {
@@ -180,14 +346,12 @@ export function createUpdater(
         Object.keys(state.bad_versions),
       );
     } catch (error) {
-      if (error instanceof UpdateRejected && error.code === "not_newer")
-        return { status: "up_to_date", version: deps.version };
+      if (error instanceof UpdateRejected && error.code === "not_newer") return upToDate;
       throw error;
     }
-    const tarballAsset = assets.get(manifest.tarball);
-    if (!tarballAsset)
+    const tarball = await read(manifest.tarball, manifest.size);
+    if (!tarball)
       throw new UpdateRejected("missing_asset", "the release has no tarball for its manifest");
-    const tarball = await download(tarballAsset, manifest.size);
     verifyTarball(tarball, manifest);
 
     const staging = stage(manifest, tarball);
@@ -219,8 +383,57 @@ export function createUpdater(
       pending: { version: manifest.version, previous, since: now(), boots: 0 },
     });
     writeCurrent(deps.paths, manifest.version);
-    log.info("switched to a new version", { from: deps.version, to: manifest.version, trigger });
-    return { status: "updated", from: deps.version, to: manifest.version, restart_required: true };
+    log.info("switched to a new version", {
+      from: deps.version,
+      to: manifest.version,
+      trigger,
+      via: source.via,
+    });
+    return {
+      status: "updated",
+      from: deps.version,
+      to: manifest.version,
+      restart_required: true,
+      via: source.via,
+    };
+  };
+
+  const apply = async (trigger: UpdateTrigger): Promise<UpdateOutcome> => {
+    if (!deps.config.update.enabled && trigger !== "manual") return { status: "disabled" };
+    const usingApi = (reason: string): void =>
+      log.warn("release download links failed; using the API", { reason });
+    // Set when the links answered 404, which is usual for a repository with no release
+    // yet. Worth a line only if the API then turns out to have one: that would mean the
+    // links no longer work the way they did.
+    let linksShowNothing = false;
+    // With a token the repository is private and the links answer 404: API only.
+    if (!loadSecrets(deps.paths)?.update_token) {
+      let links: ReleaseSource | null = null;
+      try {
+        links = await fromDownloadLinks();
+        linksShowNothing = links === null;
+      } catch (error) {
+        usingApi(reasonOf(error));
+      }
+      if (links) {
+        try {
+          return await applyFrom(links, trigger);
+        } catch (error) {
+          // Only a failure to READ leads on to the API. A release that was read and then
+          // refused stays refused, and so does anything that went wrong on this computer.
+          if (!(error instanceof SourceFailed)) throw error;
+          usingApi(error.message);
+        }
+      }
+    }
+    const api = await fromApi();
+    if (!api) return { status: "up_to_date", version: deps.version, via: "api" };
+    if (linksShowNothing) usingApi("the links show no release (HTTP 404) but the API has one");
+    try {
+      return await applyFrom(api, trigger);
+    } catch (error) {
+      throw error instanceof SourceFailed ? error.original : error;
+    }
   };
 
   const checkNow = async (trigger: UpdateTrigger): Promise<UpdateOutcome> => {

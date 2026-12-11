@@ -365,7 +365,10 @@ Try `list_browsers` first. Each connection chooses its own default computer with
   `check_interval_s` (`setup` writes 600 seconds on a first run; the schema default is 6 hours;
   the minimum is 300), and whenever the hub sends a hint. `node packages/daemon/src/main.ts update`
   runs a check now. Despite the usage text, `update --check` is parsed but ignored: the command
-  always applies a newer verified release.
+  always applies a newer verified release. Checks of a public repository need no token and do not
+  use GitHub's REST API, so its hourly limit for a network address (60 requests without a token)
+  does not hold updates back; `update rejected ... HTTP 403` in the log means both the download
+  links and the API failed.
 - **Your own releases.** Releases are built, signed and published by `.github/workflows/release.yml`
   on every push to `main`, and need a signing key that only you hold: run
   `node scripts/release-keygen.mjs`, commit the printed public key into

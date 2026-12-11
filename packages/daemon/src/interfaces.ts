@@ -103,10 +103,13 @@ export interface ToolRouter {
 
 export type UpdateTrigger = "schedule" | "hint" | "manual";
 
+/** Where a release was read from: GitHub's release download links, or its REST API. */
+export type ReleaseVia = "download" | "api";
+
 export type UpdateOutcome =
   | { status: "disabled" }
-  | { status: "up_to_date"; version: string }
-  | { status: "updated"; from: string; to: string; restart_required: boolean }
+  | { status: "up_to_date"; version: string; via?: ReleaseVia }
+  | { status: "updated"; from: string; to: string; restart_required: boolean; via?: ReleaseVia }
   | { status: "failed"; reason: string };
 
 export interface Updater {
