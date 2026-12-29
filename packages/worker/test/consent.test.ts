@@ -341,8 +341,9 @@ describe("password and handle on POST /authorize", () => {
     const { jwt, handle, cookie } = await begin();
     const statuses: number[] = [];
     // RL_STRICT allows 10 per minute per IP. A correct password resets the global lockout
-    // counter, so alternate to isolate the limiter from the lockout.
-    for (let i = 0; i < 12; i++) {
+    // counter, so alternate to isolate the limiter from the lockout. The minutes are those of
+    // the clock, so a burst can fall into two of them: 21 posts put 11 into one, always.
+    for (let i = 0; i < 21; i++) {
       const response = await postConsent(jwt, cookie, {
         handle: i % 2 ? handle : "forged-handle-0000000000000000",
         password: TEST_PASSWORD,

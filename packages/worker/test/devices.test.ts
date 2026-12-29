@@ -122,7 +122,8 @@ describe("/pair/start", () => {
   it("is rate limited per IP", async () => {
     const ip = freshIp();
     const statuses: number[] = [];
-    for (let i = 0; i < 12; i++) {
+    // 10 per clock minute: 21 requests exceed that also when they fall into two minutes.
+    for (let i = 0; i < 21; i++) {
       const response = await pairStart({ public_key: "x", name: "n", os: "o" }, ip);
       statuses.push(response.status);
     }
