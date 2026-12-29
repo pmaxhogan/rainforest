@@ -38,9 +38,17 @@ import {
  *
  * Verification is the same on both routes, and a release that fails it is refused
  * outright: the other route is never asked for a second opinion.
+ *
+ * A computer that has just woken up often runs a due check before its network is back, so
+ * a scheduled check that cannot reach anything is not a fault: it is tried again a minute
+ * later, and becomes a warning only when that goes on while the computer stays awake.
  */
 
 export const HEALTH_WINDOW_MS = 60_000;
+/** How soon a scheduled check that found no network at all is tried again. */
+export const OFFLINE_RETRY_MS = 60_000;
+/** Tries in a row without a network, on a computer that stayed awake, before a warning. */
+export const OFFLINE_WARN_AFTER = 30;
 const MAX_MANIFEST_BYTES = 4096;
 const MAX_SIGNATURE_BYTES = 256;
 
@@ -81,7 +89,29 @@ interface ReleaseSource {
 function reasonOf(error: unknown): string {
   return error instanceof UpdateRejected
     ? `${error.code}: ${error.message}`
-    : String((error as Error)?.message ?? error).slice(0, 200);
+    : [String((error as Error)?.message ?? error).slice(0, 200), noAnswerCode(error)]
+        .filter((part) => part !== null)
+        .join(": ");
+}
+
+/**
+ * The code of a request that got no answer at all (no name lookup, no route, a dropped
+ * connection), or null for any other error. fetch reports every such failure as a
+ * TypeError and keeps the real reason in its cause.
+ */
+export function noAnswerCode(error: unknown): string | null {
+  if (!(error instanceof TypeError)) return null;
+  if (error.message !== "fetch failed" && error.message !== "terminated") return null;
+  const code = (error.cause as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? code : "no answer";
+}
+
+/** Neither route could be reached: the network is down, not the release. */
+class NoNetwork extends Error {
+  constructor(code: string) {
+    super(`no network (${code})`);
+    this.name = "NoNetwork";
+  }
 }
 
 /** A source could not be read. Says nothing about the release itself. */
@@ -168,6 +198,17 @@ export function createUpdater(
   let health: { cancel(): void } | null = null;
   let running = false;
   let stopped = true;
+  /** Scheduled checks in a row that found no network, and when the next one is due. */
+  let offline = { tries: 0, due: 0 };
+  const online = (): void => {
+    offline = { tries: 0, due: 0 };
+  };
+  /** Soon while the network has only just gone, on the ordinary interval otherwise. */
+  const nextCheckIn = (): number => {
+    const interval = deps.config.update.check_interval_s * 1000;
+    const soon = offline.tries > 0 && offline.tries < OFFLINE_WARN_AFTER;
+    return soon ? Math.min(interval, OFFLINE_RETRY_MS) : interval;
+  };
 
   const headers = (accept: string): Record<string, string> => {
     const token = loadSecrets(deps.paths)?.update_token;
@@ -406,6 +447,17 @@ export function createUpdater(
     // yet. Worth a line only if the API then turns out to have one: that would mean the
     // links no longer work the way they did.
     let linksShowNothing = false;
+    // Set when github.com gave no answer at all. Whether that says something about the
+    // links or only that there is no network is known once the API has been tried.
+    const linksUnreachable: string[] = [];
+    const linksFailed = (error: unknown, reason: string): void => {
+      if (noAnswerCode(error) === null) usingApi(reason);
+      else linksUnreachable.push(reason);
+    };
+    const noNetworkOr = (error: unknown): unknown => {
+      const code = noAnswerCode(error);
+      return code === null ? error : new NoNetwork(code);
+    };
     // With a token the repository is private and the links answer 404: API only.
     if (!loadSecrets(deps.paths)?.update_token) {
       let links: ReleaseSource | null = null;
@@ -413,7 +465,7 @@ export function createUpdater(
         links = await fromDownloadLinks();
         linksShowNothing = links === null;
       } catch (error) {
-        usingApi(reasonOf(error));
+        linksFailed(error, reasonOf(error));
       }
       if (links) {
         try {
@@ -422,28 +474,56 @@ export function createUpdater(
           // Only a failure to READ leads on to the API. A release that was read and then
           // refused stays refused, and so does anything that went wrong on this computer.
           if (!(error instanceof SourceFailed)) throw error;
-          usingApi(error.message);
+          linksFailed(error.original, error.message);
         }
       }
     }
-    const api = await fromApi();
+    let api: ReleaseSource | null;
+    try {
+      api = await fromApi();
+    } catch (error) {
+      if (noAnswerCode(error) === null) for (const reason of linksUnreachable) usingApi(reason);
+      throw noNetworkOr(error);
+    }
+    for (const reason of linksUnreachable) usingApi(reason);
     if (!api) return { status: "up_to_date", version: deps.version, via: "api" };
     if (linksShowNothing) usingApi("the links show no release (HTTP 404) but the API has one");
     try {
       return await applyFrom(api, trigger);
     } catch (error) {
-      throw error instanceof SourceFailed ? error.original : error;
+      throw error instanceof SourceFailed ? noNetworkOr(error.original) : error;
     }
+  };
+
+  /** One quiet line when it starts, one warning if it lasts. */
+  const noteOffline = (reason: string): void => {
+    // Timers stand still while a computer sleeps, so a try that comes well after it was
+    // due means it slept: count from the start again.
+    const slept = offline.tries > 0 && now() - offline.due > OFFLINE_RETRY_MS;
+    if (offline.tries === 0) log.info("no network for the update check; trying again", { reason });
+    offline.tries = slept ? 1 : offline.tries + 1;
+    offline.due = now() + nextCheckIn();
+    if (offline.tries === OFFLINE_WARN_AFTER)
+      log.warn("still no network for update checks", { reason, tries: offline.tries });
   };
 
   const checkNow = async (trigger: UpdateTrigger): Promise<UpdateOutcome> => {
     if (running) return { status: "failed", reason: "an update check is already running" };
     running = true;
     try {
-      return await apply(trigger);
+      const outcome = await apply(trigger);
+      online();
+      return outcome;
     } catch (error) {
+      if (error instanceof NoNetwork && trigger === "schedule") {
+        noteOffline(error.message);
+        return { status: "failed", reason: error.message };
+      }
+      online();
       const reason =
-        error instanceof UpdateRejected ? `${error.code}: ${error.message}` : "update check failed";
+        error instanceof UpdateRejected || error instanceof NoNetwork
+          ? reasonOf(error)
+          : "update check failed";
       log.warn("update rejected", { reason });
       return { status: "failed", reason };
     } finally {
@@ -484,15 +564,15 @@ export function createUpdater(
     return "none";
   };
 
-  const schedule = (): void => {
+  const schedule = (ms: number): void => {
     if (stopped) return;
     poll = setTimer(() => {
       void checkNow("schedule").then((outcome) => {
         if (outcome.status === "updated" && outcome.restart_required)
           deps.requestRestart(`updated to ${outcome.to}`);
-        schedule();
+        schedule(nextCheckIn());
       });
-    }, deps.config.update.check_interval_s * 1000);
+    }, ms);
   };
 
   return {
@@ -518,13 +598,7 @@ export function createUpdater(
         health = setTimer(tick, 2000);
       }
       // First check soon after start, then on the interval.
-      poll = setTimer(() => {
-        void checkNow("schedule").then((outcome) => {
-          if (outcome.status === "updated" && outcome.restart_required)
-            deps.requestRestart(`updated to ${outcome.to}`);
-          schedule();
-        });
-      }, 20_000);
+      schedule(20_000);
     },
     stop() {
       stopped = true;

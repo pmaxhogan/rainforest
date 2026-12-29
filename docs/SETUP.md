@@ -368,7 +368,9 @@ Try `list_browsers` first. Each connection chooses its own default computer with
   always applies a newer verified release. Checks of a public repository need no token and do not
   use GitHub's REST API, so its hourly limit for a network address (60 requests without a token)
   does not hold updates back; `update rejected ... HTTP 403` in the log means both the download
-  links and the API failed.
+  links and the API failed. A check that finds no network at all, as happens right after a computer
+  wakes up, is one `no network for the update check` line and is tried again every minute; it
+  becomes a warning only after half an hour awake without a network.
 - **Your own releases.** Releases are built, signed and published by `.github/workflows/release.yml`
   on every push to `main`, and need a signing key that only you hold: run
   `node scripts/release-keygen.mjs`, commit the printed public key into

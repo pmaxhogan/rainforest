@@ -8,7 +8,14 @@ import { guardPendingUpdate, MAX_PENDING_BOOTS } from "../src/launcher.ts";
 import { readCurrent, readState, writeCurrent, writeState } from "../src/layout.ts";
 import { nullLogger, type Logger } from "../src/log.ts";
 import { versionDir } from "../src/paths.ts";
-import { createUpdater, HEALTH_WINDOW_MS, releaseTagOf } from "../src/updater/index.ts";
+import {
+  createUpdater,
+  HEALTH_WINDOW_MS,
+  noAnswerCode,
+  OFFLINE_RETRY_MS,
+  OFFLINE_WARN_AFTER,
+  releaseTagOf,
+} from "../src/updater/index.ts";
 import {
   UpdateRejected,
   checkUpgrade,
@@ -865,5 +872,110 @@ describe("launcher rollback guard", () => {
     writeFileSync(paths.stateFile, "{not json");
     expect(guardPendingUpdate(paths.root)).toBeNull();
     expect(readCurrent(paths)).toBe("0.1.5");
+  });
+});
+
+describe("no network", () => {
+  const unreachable = (code = "ENOTFOUND"): TypeError =>
+    new TypeError("fetch failed", { cause: Object.assign(new Error("lookup"), { code }) });
+  const settled = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+  function offlineSetup() {
+    const s = setup();
+    const recorded = recordingLogger();
+    const net = { up: false };
+    const rel = release("0.1.5");
+    const web = downloadFetch(rel);
+    const fetchFn = (async (input: unknown, init?: RequestInit) => {
+      if (!net.up) throw unreachable();
+      return web.fetchFn(input as string, init);
+    }) as typeof fetch;
+    const updater = s.make(rel, "0.1.5", {}, undefined, fetchFn, recorded.log);
+    /** Run the pending timer as if it fired `late` ms after it was due. */
+    const fire = async (late = 0): Promise<void> => {
+      const timer = s.timers.pop()!;
+      s.advance(timer.ms + late);
+      timer.fn();
+      await settled();
+    };
+    const at = (level: string) => recorded.lines.filter((l) => l.level === level);
+    return { ...s, updater, net, fire, at };
+  }
+  const interval = config.update.check_interval_s * 1000;
+
+  test("a scheduled check without a network is one quiet line and is tried again soon", async () => {
+    const s = offlineSetup();
+    s.updater.start();
+    await s.fire();
+    expect(s.at("warn")).toEqual([]);
+    expect(s.at("info")).toHaveLength(1);
+    expect(s.at("info")[0]!.text).toContain("no network (ENOTFOUND)");
+    expect(s.timers.at(-1)!.ms).toBe(OFFLINE_RETRY_MS);
+    await s.fire();
+    expect(s.at("info")).toHaveLength(1);
+    s.net.up = true;
+    await s.fire();
+    expect(s.at("warn")).toEqual([]);
+    expect(s.timers.at(-1)!.ms).toBe(interval);
+  });
+
+  test("a lasting outage is one warning, then the ordinary interval", async () => {
+    const s = offlineSetup();
+    s.updater.start();
+    for (let i = 1; i < OFFLINE_WARN_AFTER; i++) await s.fire();
+    expect(s.at("warn")).toEqual([]);
+    await s.fire();
+    expect(s.at("warn").map((l) => l.msg)).toEqual(["still no network for update checks"]);
+    expect(s.timers.at(-1)!.ms).toBe(interval);
+    for (let i = 0; i < 40; i++) await s.fire();
+    expect(s.at("warn")).toHaveLength(1);
+  });
+
+  test("a computer that keeps going back to sleep never gets to the warning", async () => {
+    const s = offlineSetup();
+    s.updater.start();
+    for (let i = 0; i < 3 * OFFLINE_WARN_AFTER; i++) await s.fire(15 * 60_000);
+    expect(s.at("warn")).toEqual([]);
+  });
+
+  test("a check somebody asked for says so at once", async () => {
+    const s = offlineSetup();
+    expect(await s.updater.checkNow("manual")).toEqual({
+      status: "failed",
+      reason: "no network (ENOTFOUND)",
+    });
+    expect(s.at("warn").map((l) => l.msg)).toEqual(["update rejected"]);
+  });
+
+  test("an answer that is an error is still a warning, not a missing network", async () => {
+    const s = setup();
+    const recorded = recordingLogger();
+    const web = downloadFetch(release("0.1.9"), {
+      intercept: (url) => {
+        if (new URL(url).hostname === "github.com") throw unreachable("ECONNRESET");
+        return undefined;
+      },
+    });
+    const outcome = await s
+      .make(null, "0.1.5", {}, undefined, web.fetchFn, recorded.log)
+      .checkNow("schedule");
+    expect(outcome).toEqual({
+      status: "failed",
+      reason: "list_failed: release lookup failed: HTTP 403",
+    });
+    expect(recorded.lines.filter((l) => l.level === "warn").map((l) => l.text)).toEqual([
+      expect.stringContaining("fetch failed: ECONNRESET"),
+      expect.stringContaining("HTTP 403"),
+    ]);
+  });
+
+  test("only a request that got no answer counts as one", () => {
+    expect(noAnswerCode(unreachable("EAI_AGAIN"))).toBe("EAI_AGAIN");
+    expect(noAnswerCode(new TypeError("terminated"))).toBe("no answer");
+    expect(noAnswerCode(unreachable("not a code"))).toBe("no answer");
+    expect(noAnswerCode(new TypeError("x is not a function"))).toBeNull();
+    expect(noAnswerCode(new Error("fetch failed"))).toBeNull();
+    expect(noAnswerCode(new UpdateRejected("list_failed", "HTTP 403"))).toBeNull();
+    expect(noAnswerCode(undefined)).toBeNull();
   });
 });
