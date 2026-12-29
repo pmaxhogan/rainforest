@@ -56,10 +56,10 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
+    # Only default-days here: GitHub does not support the semver-*-days keys for
+    # github-actions, and with them in the file no version update ever ran for this
+    # repository, npm included.
     cooldown:
       default-days: 5
-      semver-major-days: 14
-      semver-minor-days: 5
-      semver-patch-days: 5
     commit-message:
       prefix: "deps(actions)"
