@@ -13,7 +13,7 @@ import {
 } from "./cart-writes.ts";
 import { getMedia, getReviewSummary, getReviews, getVariants } from "./catalog.ts";
 import type { Flow } from "./common.ts";
-import { showOnScreen } from "./handoff.ts";
+import { resumeAfterCheck, showOnScreen } from "./handoff.ts";
 import {
   addToList,
   createList,
@@ -45,6 +45,7 @@ export const FLOWS: Readonly<Record<string, Flow>> = {
   get_list: getList,
   get_price_history: getPriceHistory,
   show_on_screen: showOnScreen,
+  resume_after_check: resumeAfterCheck,
   add_to_cart: addToCart,
   remove_from_cart: removeFromCart,
   save_for_later: saveForLater,
@@ -81,6 +82,7 @@ export function forCall(browser: SessionProvider, limits: CallLimits): SessionPr
     pacer: () => browser.pacer(),
     setSignedIn: (value) => browser.setSignedIn(value),
     showOnScreen: (url) => browser.showOnScreen(url),
+    resumeAfterCheck: () => browser.resumeAfterCheck(),
   };
 }
 

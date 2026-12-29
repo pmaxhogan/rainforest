@@ -8,6 +8,7 @@ import {
   MAX_GAP_MS,
   MIN_GAP_MS,
   Pacer,
+  RESUME_GUARD_MS,
 } from "../src/pacing.ts";
 
 function clock(start = 1_000_000_000) {
@@ -125,6 +126,39 @@ test("cool-down blocks every page type until it expires", () => {
   expect(p.state.coolDownReason).toBe("captcha");
   c.advance(DEFAULT_COOLDOWN_MS + 1);
   expect(p.plan("search").ok).toBe(true);
+});
+
+test("resume ends the cool-down of a soft challenge, and only that", () => {
+  const c = clock();
+  const p = new Pacer({ now: c.now });
+  expect(p.resume()).toEqual({ resumed: false, why: "not_cooling_down", waitMs: 0 });
+  p.coolDown("soft_challenge");
+  expect(p.plan("cart").ok).toBe(false);
+  expect(p.resume()).toEqual({ resumed: true });
+  expect(p.plan("cart").ok).toBe(true);
+  for (const reason of ["captcha", "sign_in", "interstitial", "throttled"]) {
+    const other = new Pacer({ now: c.now });
+    other.coolDown(reason);
+    expect(other.resume()).toMatchObject({ resumed: false, why: "other_reason" });
+    expect(other.plan("cart").ok).toBe(false);
+  }
+});
+
+test("a check that comes back soon after a resume runs its full cool-down, also after a restart", () => {
+  const c = clock();
+  const p = new Pacer({ now: c.now });
+  p.coolDown("soft_challenge");
+  p.resume();
+  c.advance(RESUME_GUARD_MS - 1);
+  p.coolDown("soft_challenge");
+  // The state is kept on disk between runs.
+  const again = new Pacer({ now: c.now, state: JSON.parse(JSON.stringify(p.state)) });
+  expect(again.resume()).toEqual({ resumed: false, why: "too_soon", waitMs: DEFAULT_COOLDOWN_MS });
+  c.advance(DEFAULT_COOLDOWN_MS + 1);
+  expect(again.plan("cart").ok).toBe(true);
+  // The next check is a new one.
+  again.coolDown("soft_challenge");
+  expect(again.resume()).toEqual({ resumed: true });
 });
 
 test("an unknown page type fails closed", () => {

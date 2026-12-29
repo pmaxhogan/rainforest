@@ -6,6 +6,7 @@ import {
   EmbeddedBroker,
   ExternalBroker,
   Pacer,
+  type ResumeOutcome,
   emptyPacingState,
   humanCheckUrl,
   portInUse,
@@ -77,6 +78,8 @@ export interface SessionProvider {
   setSignedIn(value: boolean | null): void;
   /** Hand a page to the human: a normal, non-automation tab brought to the front. */
   showOnScreen(url: string): void;
+  /** The owner says the soft check is cleared: end its cool-down (see Pacer.resume). */
+  resumeAfterCheck(): ResumeOutcome;
 }
 
 export interface ControllerDeps {
@@ -484,6 +487,12 @@ export function createBrowserController(
     pacer: () => pacer,
     setSignedIn(value) {
       signedIn = value;
+    },
+    resumeAfterCheck() {
+      const outcome = pacer.resume();
+      if (outcome.resumed) savePacing();
+      log.info("resume after a check", { ...outcome });
+      return outcome;
     },
     showOnScreen(url) {
       startBrowser(chromeOpenUrlCommand(paths.platform, config.chrome, url), true);

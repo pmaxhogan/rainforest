@@ -556,6 +556,7 @@ async function tryStart(options: HarnessOptions): Promise<HarnessStart> {
       setSignedIn: () => {},
       // Never open anything outside the test browser.
       showOnScreen: (url) => void shown.push(url),
+      resumeAfterCheck: () => pacer.resume(),
       shown,
     };
     const router = createRouter(provider);

@@ -21,6 +21,7 @@ const EXPECTED_TOOLS = [
   "list_browsers",
   "select_browser",
   "show_on_screen",
+  "resume_after_check",
   "search",
   "get_product",
   "get_variants",
@@ -58,6 +59,7 @@ const EXPECTED_TOOLS = [
 
 const EXPECTED_WRITES = [
   "show_on_screen",
+  "resume_after_check",
   "add_to_cart",
   "set_cart_quantity",
   "remove_from_cart",

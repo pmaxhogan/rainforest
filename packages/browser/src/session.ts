@@ -665,7 +665,10 @@ export class BrowserSession {
     throw new RfError(
       "needs_human",
       opened
-        ? `${message}; it is now open in a normal browser tab on that computer for the owner`
+        ? `${message}; it is now open in a normal browser tab on that computer for the owner. ` +
+            (this.#options.pacer.state.noResume
+              ? "It came back right after a resume, so this cool-down runs its full time"
+              : "Once the owner says they clicked through it, call resume_after_check")
         : message,
       {
         kind,

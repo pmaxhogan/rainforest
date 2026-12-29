@@ -47,20 +47,20 @@ Early (version 0.1), but most of the registry is built. This section is the one 
 repository documentation that tracks it, together with the Status table in docs/TOOLS.md; check
 `FLOWS` in `packages/daemon/src/flows/index.ts` for the tools the daemon implements today.
 
-| Area                                                                                                                | State                                                                                                                                         |
-| ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker: OAuth, consent, MCP endpoint, pairing                                                                       | Implemented                                                                                                                                   |
-| Worker: Hub Durable Object, admin page (pairings, devices, clients), audit                                          | Implemented                                                                                                                                   |
-| Daemon: hub client, supervisor, presence, audit                                                                     | Implemented                                                                                                                                   |
-| Daemon: autostart (LaunchAgent / Scheduled Task)                                                                    | Implemented; the Windows hidden launch is unverified                                                                                          |
-| Daemon: signed self-update with rollback, install from an unpacked release                                          | Implemented                                                                                                                                   |
-| Rails: URL policy, network guard, navigation guard, click guard, pacing                                             | Implemented                                                                                                                                   |
-| Read tools (18), including search, orders, lists, reviews and price history                                         | Implemented                                                                                                                                   |
-| Write tools: the cart writes, the list writes (`create_list` through `remove_from_list`); hand-off `show_on_screen` | Implemented                                                                                                                                   |
-| Planned options                                                                                                     | Planned: coupon clipping (`clip_coupon` on `add_to_cart`, accepted and ignored) and the copy mode of `move_list_item` (answers `unsupported`) |
-| `rainforestd doctor`                                                                                                | Implemented                                                                                                                                   |
-| `rainforestd capture`                                                                                               | Placeholder: the command exists but exits 1                                                                                                   |
-| Mock storefront and end-to-end suite                                                                                | Implemented (`npm run test:e2e`); informational in CI                                                                                         |
+| Area                                                                                                                                      | State                                                                                                                                         |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker: OAuth, consent, MCP endpoint, pairing                                                                                             | Implemented                                                                                                                                   |
+| Worker: Hub Durable Object, admin page (pairings, devices, clients), audit                                                                | Implemented                                                                                                                                   |
+| Daemon: hub client, supervisor, presence, audit                                                                                           | Implemented                                                                                                                                   |
+| Daemon: autostart (LaunchAgent / Scheduled Task)                                                                                          | Implemented; the Windows hidden launch is unverified                                                                                          |
+| Daemon: signed self-update with rollback, install from an unpacked release                                                                | Implemented                                                                                                                                   |
+| Rails: URL policy, network guard, navigation guard, click guard, pacing                                                                   | Implemented                                                                                                                                   |
+| Read tools (18), including search, orders, lists, reviews and price history                                                               | Implemented                                                                                                                                   |
+| Write tools: the cart writes, the list writes (`create_list` through `remove_from_list`); hand-off `show_on_screen`, `resume_after_check` | Implemented                                                                                                                                   |
+| Planned options                                                                                                                           | Planned: coupon clipping (`clip_coupon` on `add_to_cart`, accepted and ignored) and the copy mode of `move_list_item` (answers `unsupported`) |
+| `rainforestd doctor`                                                                                                                      | Implemented                                                                                                                                   |
+| `rainforestd capture`                                                                                                                     | Placeholder: the command exists but exits 1                                                                                                   |
+| Mock storefront and end-to-end suite                                                                                                      | Implemented (`npm run test:e2e`); informational in CI                                                                                         |
 
 Nothing here has been security audited. Read docs/SECURITY.md before connecting an account you
 care about.
@@ -115,13 +115,15 @@ See docs/ARCHITECTURE.md for the full picture.
 
 ## Tools
 
-The registry in `packages/core/src/tools.ts` defines 36 tools. One line each, from the registry;
+The registry in `packages/core/src/tools.ts` defines 37 tools. One line each, from the registry;
 arguments, results and errors are in docs/TOOLS.md.
 
 **Browsers**
 
 - `list_browsers` - list your computers that can drive Amazon, with presence and selection.
 - `select_browser` - set the default browser for this connection only.
+- `resume_after_check` - end a computer's cool-down once you have clicked through Amazon's
+  "continue shopping" check there
 - `show_on_screen` - open a product, cart, list or order page in a normal tab for you to use by
   hand (the only route to checkout).
 

@@ -1,5 +1,8 @@
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
+import { getTool } from "@rainforest/core";
 import {
   HUMAN_CHECK_OPEN_GAP_MS,
   chromeOpenCheckCommand,
@@ -7,6 +10,7 @@ import {
   windowsChromeCandidates,
   type ControllerDeps,
 } from "../src/browser-controller.ts";
+import { createRouter } from "../src/flows/index.ts";
 import type { Logger } from "../src/log.ts";
 import { sampleConfig } from "./fakes.ts";
 import { tmpPaths } from "./helpers.ts";
@@ -68,7 +72,7 @@ function rig(
     }) as unknown as NonNullable<ControllerDeps["spawn"]>,
   };
   const controller = createBrowserController(deps);
-  return { controller, spawned, lines, advance: (ms: number) => (clock += ms) };
+  return { controller, paths: deps.paths, spawned, lines, advance: (ms: number) => (clock += ms) };
 }
 
 describe("opening the check for the owner", () => {
@@ -210,5 +214,41 @@ describe("chromeOpenCheckCommand", () => {
       file: "google-chrome",
       args: ["--profile-directory=Default", CHECK],
     });
+  });
+});
+
+describe("resuming once the owner cleared the check", () => {
+  const call = (r: ReturnType<typeof rig>, args: Record<string, unknown>) =>
+    createRouter(r.controller).call(getTool("resume_after_check")!, args, {
+      id: "call-1",
+      deadline_ms: 1000,
+      signal: new AbortController().signal,
+    });
+  const said = { browser: "Desk", owner_cleared_it: true };
+
+  test("ends the cool-down, saves that, and starts no browser", async () => {
+    const r = rig("darwin");
+    r.controller.pacer().coolDown("soft_challenge");
+    expect(r.controller.status().cooling_down_until).not.toBeNull();
+    expect((await call(r, said)).data).toMatchObject({ changed: true });
+    expect(r.controller.status().cooling_down_until).toBeNull();
+    const saved = JSON.parse(readFileSync(join(r.paths.root, "pacing.json"), "utf8"));
+    expect(saved.coolingDownUntil).toBe(0);
+    expect(r.spawned).toEqual([]);
+    expect((await call(r, said)).data).toMatchObject({ changed: false });
+  });
+
+  test("refuses for a captcha, and without the owner's word", async () => {
+    const r = rig("darwin");
+    r.controller.pacer().coolDown("captcha");
+    await expect(call(r, said)).rejects.toMatchObject({ payload: { code: "throttled" } });
+    await expect(call(r, { browser: "Desk" })).rejects.toMatchObject({
+      payload: { code: "invalid_arguments" },
+    });
+    expect(r.controller.status().cooling_down_until).not.toBeNull();
+    const input = getTool("resume_after_check")!.input;
+    expect(input.safeParse(said).success).toBe(true);
+    expect(input.safeParse({ browser: "Desk", owner_cleared_it: false }).success).toBe(false);
+    expect(input.safeParse({ owner_cleared_it: true }).success).toBe(false);
   });
 });

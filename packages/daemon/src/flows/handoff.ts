@@ -54,3 +54,24 @@ export const showOnScreen: Flow = async (args, ctx) => {
     note: "opened in a normal browser tab on this computer for the owner; automation is not attached to it",
   };
 };
+
+/**
+ * The owner clicked through the store's "continue shopping" check, so the computer need
+ * not sit out the rest of the hour. This believes the caller: nothing here can see whether
+ * the page was cleared. A check that comes straight back runs its full cool-down.
+ */
+export const resumeAfterCheck: Flow = async (args, ctx) => {
+  if (args.owner_cleared_it !== true)
+    throw new RfError("invalid_arguments", "only the owner's own word ends a cool-down");
+  const outcome = ctx.browser.resumeAfterCheck();
+  if (outcome.resumed) return { changed: true, note: "the computer takes calls again" };
+  if (outcome.why === "not_cooling_down")
+    return { changed: false, note: "this computer was not cooling down" };
+  throw new RfError(
+    "throttled",
+    outcome.why === "too_soon"
+      ? "the check came back within 10 minutes of the last resume, so this cool-down runs its full time"
+      : "this cool-down did not come from the continue-shopping check, so it runs its full time",
+    { retry_after_s: Math.ceil(outcome.waitMs / 1000), details: { reason: outcome.why } },
+  );
+};

@@ -162,6 +162,29 @@ export const TOOLS: readonly ToolDef[] = [
     }),
   }),
 
+  tool({
+    name: "resume_after_check",
+    title: "Resume after a cleared check",
+    kind: "write",
+    pacing: "none",
+    description:
+      "End a computer's 60 minute cool-down early, after Amazon's \"continue shopping\" check. Call it ONLY after " +
+      "the owner has told you, in this conversation, that they clicked through that page on that computer; never " +
+      "on your own guess. It loads nothing and clears nothing by itself. Other cool-downs (captcha, sign-in, " +
+      "Amazon throttling) are not ended, and neither is a check that came back within 10 minutes of the last " +
+      "resume: that one runs its full time. Result: {changed}; false when the computer was not cooling down.",
+    input: z.object({
+      browser: z
+        .string()
+        .min(1)
+        .max(64)
+        .describe("The computer whose check the owner cleared (id, name or alias)"),
+      owner_cleared_it: z
+        .literal(true)
+        .describe("true: the owner said they clicked through the check on that computer"),
+    }),
+  }),
+
   // ---- catalog reads
   tool({
     name: "search",

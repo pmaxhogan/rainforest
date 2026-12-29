@@ -257,7 +257,9 @@ started, the daemon opens that address in a normal tab of the configured profile
   not, nothing is opened. It is logged by path only.
 - The automation tab never loads the page, and nothing clicks it or reads it. At most one such tab
   is opened in ten minutes, and the refusal claims a tab only if the browser really was started.
-- The cool-down is not shortened by any of this.
+- Opening the page does not shorten the cool-down. `resume_after_check` ends it early, for this check
+  only, when the caller states that the owner clicked through the page. The daemon cannot verify
+  that; if the check comes back within 10 minutes, that cool-down cannot be ended early.
 
 Pacing is per computer, and Amazon counts the account. An account driven from two computers gets
 the sum of both budgets, which is why the per-computer caps are conservative (docs/TOOLS.md).

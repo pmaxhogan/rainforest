@@ -246,7 +246,7 @@ export function createSupervisor(deps: SupervisorDeps): Supervisor {
     if (!sent) log.warn("result dropped: hub not connected", { id: call.id, tool: call.tool });
     // The budget just changed: tell the hub now rather than at the next presence tick, so
     // get_status and list_browsers do not show a stale one.
-    if (pacing) void sendPresenceNow();
+    if (pacing || call.tool === "resume_after_check") void sendPresenceNow();
     scheduleIdleDetach();
   }
 

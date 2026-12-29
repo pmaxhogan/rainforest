@@ -51,7 +51,10 @@ const INSTRUCTIONS =
   "you intend, and do not repeat a call to check a result. A wait of under a minute for the budget is made " +
   "inside the call, so a throttled error means a longer one: its retry_after_s is the exact " +
   "wait; wait that long, not longer, and do not retry sooner. A write that fails with details.write " +
-  '"unverified" had already clicked: the change may have been made, so read the cart or list before retrying.';
+  '"unverified" had already clicked: the change may have been made, so read the cart or list before retrying. ' +
+  "After most cart changes Amazon shows a check on the next page load, so do your reads first and put all " +
+  "changes together at the end. When a call fails with details.opened_for_owner, tell the owner a " +
+  '"continue shopping" page is waiting on that computer; once they say they clicked it, call resume_after_check.';
 
 function safeJson(value: string): unknown {
   try {

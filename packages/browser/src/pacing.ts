@@ -91,7 +91,21 @@ export interface PacingState {
   lastLoadAt: number;
   coolingDownUntil: number;
   coolDownReason?: string;
+  /** When the owner's word last ended a cool-down early. */
+  resumedAt?: number;
+  /** The current cool-down runs its full time: its check came back right after a resume. */
+  noResume?: boolean;
 }
+
+/**
+ * A check that comes back this soon after a cool-down was ended early gets the full
+ * cool-down: it cannot be ended early again.
+ */
+export const RESUME_GUARD_MS = 10 * 60_000;
+
+export type ResumeOutcome =
+  | { resumed: true }
+  | { resumed: false; why: "not_cooling_down" | "other_reason" | "too_soon"; waitMs: number };
 
 export function emptyPacingState(): PacingState {
   return { loads: {}, lastLoadAt: 0, coolingDownUntil: 0 };
@@ -354,6 +368,26 @@ export class Pacer {
   coolDown(reason: string, durationMs = DEFAULT_COOLDOWN_MS): void {
     this.#state.coolingDownUntil = Math.max(this.#state.coolingDownUntil, this.#now() + durationMs);
     this.#state.coolDownReason = reason;
+    const resumedAt = this.#state.resumedAt;
+    this.#state.noResume =
+      typeof resumedAt === "number" && this.#now() - resumedAt < RESUME_GUARD_MS;
+  }
+
+  /**
+   * End the cool-down after a soft challenge, because the owner says the page is cleared.
+   * Any other cool-down stays, and so does one whose check came back right after a resume.
+   */
+  resume(): ResumeOutcome {
+    const now = this.#now();
+    const waitMs = this.#state.coolingDownUntil - now;
+    if (!(waitMs > 0)) return { resumed: false, why: "not_cooling_down", waitMs: 0 };
+    if (this.#state.coolDownReason !== "soft_challenge")
+      return { resumed: false, why: "other_reason", waitMs };
+    if (this.#state.noResume === true) return { resumed: false, why: "too_soon", waitMs };
+    this.#state.coolingDownUntil = 0;
+    delete this.#state.coolDownReason;
+    this.#state.resumedAt = now;
+    return { resumed: true };
   }
 
   /** Remaining budget per type, for get_status. */
