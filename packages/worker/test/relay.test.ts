@@ -287,6 +287,18 @@ describe("browser selection", () => {
       expect(started.browser.note).toBeUndefined();
     });
 
+    it("still gets a hand-off, which belongs on the screen the owner is at", async () => {
+      const a = await onlineWith("Desk Mac", {
+        idle_s: 2,
+        cooling_down_until: Date.now() + HALF_HOUR,
+      });
+      await onlineWith("Laptop", { idle_s: 600 });
+      const started = await start(GRANT_A, "show_on_screen", { target: { type: "cart" } });
+      expect(started).toMatchObject({ ok: true, browser: { id: a.device.deviceId } });
+      if (!started.ok) return;
+      expect(started.browser.note).toBeUndefined();
+    });
+
     it("is not passed over once the cool-down is over", async () => {
       const a = await onlineWith("Desk Mac", { idle_s: 2, cooling_down_until: Date.now() - 1000 });
       await onlineWith("Laptop", { idle_s: 600 });

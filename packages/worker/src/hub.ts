@@ -657,6 +657,7 @@ export class Hub extends DurableObject<Env> {
   #resolve(
     grantKey: string,
     explicit: string | undefined,
+    tool: string,
   ): { ok: true; row: BrowserRow; note?: string } | { ok: false; error: ErrorPayload } {
     const selected = this.#selection(grantKey);
     const rows = this.#devices().map((d) => this.#browserRow(d, selected));
@@ -700,8 +701,12 @@ export class Hub extends DurableObject<Env> {
     // selected computer is never passed over. If every online computer is cooling down, the
     // most recently active one still gets the call, so the caller learns the real wait.
     const now = Date.now();
+    // A hand-off loads nothing in the automation tab, so a cool-down does not matter to it, and
+    // it belongs on the screen the owner is at.
     const cooling = (r: BrowserRow): boolean =>
-      typeof r.cooling_down_until === "number" && r.cooling_down_until > now;
+      tool !== "show_on_screen" &&
+      typeof r.cooling_down_until === "number" &&
+      r.cooling_down_until > now;
     const mostActive = byActivity[0]!;
     const pick = byActivity.find((r) => !cooling(r)) ?? mostActive;
     if (selected) {
@@ -735,7 +740,7 @@ export class Hub extends DurableObject<Env> {
     if (!def || def.kind === "hub")
       return { ok: false, error: { code: "invalid_arguments", message: "unknown tool" } };
     const explicit = typeof input.args.browser === "string" ? input.args.browser : undefined;
-    const resolved = this.#resolve(input.grantKey, explicit);
+    const resolved = this.#resolve(input.grantKey, explicit, input.tool);
     const argsForAudit = def.kind === "write" ? JSON.stringify(input.args).slice(0, 4000) : null;
     if (!resolved.ok) {
       this.#audit({

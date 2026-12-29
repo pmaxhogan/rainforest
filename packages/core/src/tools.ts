@@ -476,7 +476,9 @@ export const TOOLS: readonly ToolDef[] = [
     kind: "write",
     pacing: "cart",
     description:
-      "Add ONE specific offer to the cart, always in two steps: offer_id must come from get_buying_options. " +
+      "Add ONE specific offer to the cart. Use it when the owner asks you to add it yourself; by default open the " +
+      "product with show_on_screen (or give its link) and let the owner add it, because an add made here usually " +
+      "draws an Amazon check. Always in two steps: offer_id must come from get_buying_options. " +
       "Costs 1 page load right after get_buying_options for the same item, else 2, and needs room for one more: " +
       "when they do not fit it adds nothing and fails with throttled, and retry_after_s is the exact wait (the message says so if the offer_id will have expired by then). " +
       'If an error has details.write "unverified", the control was already clicked and only the check afterwards ' +
