@@ -5,6 +5,7 @@ import {
   parseSearchHistory,
   parseSubscriptions,
 } from "@rainforest/parsers";
+import { forgetOpenCart, noteCartLoaded, takeChangedCart } from "./cart-writes.ts";
 import { guardedClick } from "./click-guard.ts";
 import {
   AMAZON,
@@ -23,13 +24,13 @@ export const getCart: Flow = async (args, ctx) => {
   if (continued) return continued;
   const session = await ctx.browser.session();
   return await session.run(async (page) => {
-    const { result, capture } = await readPage(
-      page,
-      `${AMAZON}/gp/cart/view.html`,
-      "cart",
-      "cart",
-      parseCart,
-    );
+    let read = await takeChangedCart(page);
+    if (!read) {
+      forgetOpenCart();
+      read = await readPage(page, `${AMAZON}/gp/cart/view.html`, "cart", "cart", parseCart);
+      noteCartLoaded(page);
+    }
+    const { result, capture } = read;
     ctx.browser.setSignedIn(true);
     const body = pageBody(result, capture);
     return fitToBudget(

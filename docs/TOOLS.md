@@ -134,13 +134,14 @@ What each tool costs in page loads:
 
 | Tool                                                                               | Loads                                                                                                       |
 | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `search`, `get_cart`, the order, subscription, history and list reads              | 1                                                                                                           |
+| `search`, the order, subscription, history and list reads                          | 1                                                                                                           |
 | `get_product`, `get_variants`, `get_media`, `get_review_summary`                   | 1 for the first of them on an ASIN, then 0 for two minutes (shared page)                                    |
 | `get_buying_options`                                                               | 2, or 1 right after a product read of the same ASIN                                                         |
+| `get_cart`                                                                         | 1, or 0 right after a cart change that left the cart open                                                   |
 | `get_reviews`                                                                      | 1, plus 1 per page after the first                                                                          |
 | `add_to_cart`                                                                      | 1 right after `get_buying_options` for the same ASIN, else 2; plus 1 when the page does not show the result |
-| `remove_from_cart`, `save_for_later`, `move_to_cart`, `delete_saved_item`          | 1, plus 1 when the page does not show the result                                                            |
-| `set_cart_quantity`                                                                | 1, plus 1 when the page does not show the result, plus 1 for each step that has to be read back             |
+| `remove_from_cart`, `save_for_later`, `move_to_cart`, `delete_saved_item`          | 1, or 0 while the cart is still open in the tab; plus 1 when the page does not show the result              |
+| `set_cart_quantity`                                                                | as above, plus 1 for each step that has to be read back                                                     |
 | the list writes                                                                    | 2 to 4                                                                                                      |
 | `show_on_screen`, `list_browsers`, `select_browser`, `get_status`, `get_audit_log` | 0                                                                                                           |
 
@@ -608,8 +609,10 @@ control and options, `seller`, `ships_from`, fulfillment, `condition`, `delivery
 
 **Notes.** `item_id` is the opaque per-line id the cart write tools take. When the budget is
 exceeded, lists are cut from the end in the order `other_sections`, then `saved_items`, then
-`active_items`, so active items survive longest. The write tools read this same page before and
-after every change.
+`active_items`, so active items survive longest. The write tools work on this
+same page, and use it as it stands while it is still open in the tab (for at most five minutes)
+instead of loading it again. Right after such a change `get_cart` reads the open page too, once;
+the next `get_cart` always loads it.
 
 ### `list_orders`
 
@@ -956,8 +959,8 @@ or `item_id` is malformed), `not_found` (no such item in the active cart; the me
 is in Saved for later), `needs_human`, `throttled`, `layout_unrecognized`, `internal` (the cart did
 not end at the wanted quantity; observed state attached), `timeout`.
 
-**Notes.** `item_id` comes from `get_cart`. The flow reads the cart, then clicks the line's
-increase or decrease control (its description must say "Increase quantity by one" or "Decrease
+**Notes.** `item_id` comes from `get_cart`. The flow reads the cart (the open page, when it is
+still in the tab and shows another quantity), then clicks the line's increase or decrease control (its description must say "Increase quantity by one" or "Decrease
 quantity by one") through the click guard once per unit, waiting for the line to record each
 applied step, and reads the cart again. The quantity never goes below 1, because the last
 decrement on the real page would delete the line; use `remove_from_cart` for that. A line whose
@@ -983,7 +986,7 @@ subtotal) and `item` identifies the line.
 current state is attached), `blocked_by_policy`, `needs_human`, `throttled`,
 `layout_unrecognized`, `internal`, `timeout`.
 
-**Notes.** Marked destructive in the MCP annotations. The flow checks that two page loads fit the pacing budget, reads the cart,
+**Notes.** Marked destructive in the MCP annotations. The flow checks that two page loads fit the pacing budget, reads the cart (the open page, when it is still in the tab and has the item),
 clicks that line's own control through the click guard, waits, looks at the page it left behind (`verified_by: page`), loads the cart again only when that page does not show the change (`verified_by: cart`), and fails with
 `internal` (observed state attached) unless the line is gone from the active cart and its ASIN is not there any more. `item_id` comes from `get_cart` and is
 checked against `^[A-Za-z0-9-]{8,64}$`.
@@ -1007,7 +1010,7 @@ subtotal) and `item` identifies the line.
 current state is attached), `blocked_by_policy`, `needs_human`, `throttled`,
 `layout_unrecognized`, `internal`, `timeout`.
 
-**Notes.** Moves the line to the Saved for later section. The flow checks that two page loads fit the pacing budget, reads the cart,
+**Notes.** Moves the line to the Saved for later section. The flow checks that two page loads fit the pacing budget, reads the cart (the open page, when it is still in the tab and has the item),
 clicks that line's own control through the click guard, waits, looks at the page it left behind (`verified_by: page`), loads the cart again only when that page does not show the change (`verified_by: cart`), and fails with
 `internal` (observed state attached) unless the ASIN left the active cart and is now in Saved for later. `item_id` comes from `get_cart` and is
 checked against `^[A-Za-z0-9-]{8,64}$`.
@@ -1031,7 +1034,7 @@ subtotal) and `item` identifies the line.
 current state is attached), `blocked_by_policy`, `needs_human`, `throttled`,
 `layout_unrecognized`, `internal`, `timeout`.
 
-**Notes.** Moves a Saved for later line back into the cart. The flow checks that two page loads fit the pacing budget, reads the cart,
+**Notes.** Moves a Saved for later line back into the cart. The flow checks that two page loads fit the pacing budget, reads the cart (the open page, when it is still in the tab and has the item),
 clicks that line's own control through the click guard, waits, looks at the page it left behind (`verified_by: page`), loads the cart again only when that page does not show the change (`verified_by: cart`), and fails with
 `internal` (observed state attached) unless the ASIN is in the active cart and no longer in Saved for later. `item_id` comes from `get_cart` and is
 checked against `^[A-Za-z0-9-]{8,64}$`.
@@ -1055,7 +1058,7 @@ subtotal) and `item` identifies the line.
 current state is attached), `blocked_by_policy`, `needs_human`, `throttled`,
 `layout_unrecognized`, `internal`, `timeout`.
 
-**Notes.** Marked destructive in the MCP annotations. The flow checks that two page loads fit the pacing budget, reads the cart,
+**Notes.** Marked destructive in the MCP annotations. The flow checks that two page loads fit the pacing budget, reads the cart (the open page, when it is still in the tab and has the item),
 clicks that line's own control through the click guard, waits, looks at the page it left behind (`verified_by: page`), loads the cart again only when that page does not show the change (`verified_by: cart`), and fails with
 `internal` (observed state attached) unless the saved line is gone. `item_id` comes from `get_cart` and is
 checked against `^[A-Za-z0-9-]{8,64}$`.

@@ -292,8 +292,8 @@ if (!start.ok) {
       const mark = h.log.length;
       const r = (await h.call("remove_from_cart", { item_id: target.item_id })) as Write;
       expect(r).toMatchObject({ changed: true, verified_by: "page" });
-      // One load to find the line; the result was read from the page it left behind.
-      expect(h.log.slice(mark).filter((l) => l.startsWith("goto "))).toHaveLength(1);
+      // The cart was open already, and the result was read from the page it left behind.
+      expect(h.log.slice(mark).filter((l) => l.startsWith("goto "))).toEqual([]);
       expect(r.before.active.map((i) => i.asin)).toContain(target.asin);
       expect(r.after.active.map((i) => i.asin)).not.toContain(target.asin);
       expect((await h.state()).session!.cart.active.map((i) => i.item_id)).not.toContain(
@@ -320,11 +320,69 @@ if (!start.ok) {
         );
         expect(err.payload.message).toMatch(/did not take effect/);
         expect(err.payload.details).toMatchObject({ verified_by: "cart" });
-        expect(h.log.slice(mark).filter((l) => l.startsWith("goto "))).toHaveLength(2);
+        expect(h.log.slice(mark).filter((l) => l.startsWith("goto "))).toHaveLength(1);
         expect((await ids()).active).toHaveLength(cart.active.length);
       } finally {
         await h.session.run((ctx) => ctx.page.unroute(ignoreWrites));
       }
+    });
+
+    const gotos = (mark: number) => h.log.slice(mark).filter((l) => l.startsWith("goto "));
+
+    it("changes that follow each other, and the read after them, load the cart once", async () => {
+      await ids(); // get_cart: the one load
+      const { active, saved } = (await h.state()).session!.cart;
+      const [first, second] = active as [(typeof active)[number], (typeof active)[number]];
+      const mark = h.log.length;
+      await h.call("set_cart_quantity", { item_id: first.item_id, quantity: first.quantity + 1 });
+      await h.call("save_for_later", { item_id: second.item_id });
+      await h.call("remove_from_cart", { item_id: first.item_id });
+      const read = (await h.call("get_cart")) as {
+        active_items: unknown[];
+        saved_items: unknown[];
+      };
+      expect(gotos(mark)).toEqual([]);
+      const now = (await h.state()).session!.cart;
+      expect(now.active).toEqual([]);
+      expect(now.saved).toHaveLength(saved.length + 1);
+      expect(read.active_items).toHaveLength(0);
+      expect(read.saved_items).toHaveLength(now.saved.length);
+      // Asked again with nothing changed here in between: something else may have.
+      await h.call("get_cart");
+      expect(gotos(mark)).toHaveLength(1);
+    });
+
+    it("the cart is loaded again when the open page does not have the item", async () => {
+      const cart = await ids();
+      const mark = h.log.length;
+      await expectRefusal(
+        () => h.call("remove_from_cart", { item_id: "00000000-0000-0000-0000-000000000000" }),
+        "not_found",
+      );
+      expect(gotos(mark)).toHaveLength(1);
+      // After a refusal the page is not trusted for the next change either.
+      await h.call("remove_from_cart", { item_id: cart.active[0]!.item_id });
+      expect(gotos(mark)).toHaveLength(2);
+    });
+
+    it("a quantity the open page already shows is checked against a fresh cart", async () => {
+      const cart = await ids();
+      const line = cart.active[0]!;
+      const mark = h.log.length;
+      const r = await h.call("set_cart_quantity", {
+        item_id: line.item_id,
+        quantity: line.quantity,
+      });
+      expect(r).toMatchObject({ changed: false });
+      expect(gotos(mark)).toHaveLength(1);
+    });
+
+    it("the cart is loaded again after the tab went elsewhere", async () => {
+      const cart = await ids();
+      await h.call("get_product", { asin: "B0FAKE0001" });
+      const mark = h.log.length;
+      await h.call("remove_from_cart", { item_id: cart.active[0]!.item_id });
+      expect(gotos(mark)).toHaveLength(1);
     });
 
     it("save_for_later then move_to_cart", async () => {

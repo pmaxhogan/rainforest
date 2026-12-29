@@ -28,6 +28,7 @@ import { RfError, TOOLS, type ToolDef } from "@rainforest/core";
 import { classifyInterstitial } from "@rainforest/parsers";
 import { pinnedExtensionDir } from "../../../scripts/e2e-extension.mjs";
 import type { SessionProvider } from "../../daemon/src/browser-controller.ts";
+import { forgetOpenCart } from "../../daemon/src/flows/cart-writes.ts";
 import { setSettleScaleForTests } from "../../daemon/src/flows/common.ts";
 import { createRouter } from "../../daemon/src/flows/index.ts";
 import type { ToolRouter } from "../../daemon/src/interfaces.ts";
@@ -594,6 +595,8 @@ async function tryStart(options: HarnessOptions): Promise<HarnessStart> {
         JSON.parse(await controlRequest(site, cert.cert, "GET", "/__mock/state")) as MockStateView,
       reset: async () => {
         await controlRequest(site, cert.cert, "POST", "/__mock/reset");
+        // The cart just changed behind the daemon's back.
+        forgetOpenCart();
       },
       clearCoolDown: () => {
         pacer.state.coolingDownUntil = 0;

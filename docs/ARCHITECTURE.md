@@ -219,7 +219,10 @@ being read back:
    Pacing and cool-down), so a wait never falls between a click and the read of its result. The
    refusal's `retry_after_s` is the computed time until all of the flow's loads fit;
 2. read the cart or list, and find the exact line the caller named (otherwise `not_found` with the
-   observed state);
+   observed state). A cart page that is still open in the tab, at most five minutes old and with
+   that line on it, is used as it stands: the first page load after a change is what Amazon
+   answers with a check most often, so changes that follow each other make none in between. A
+   failed change makes the next one load the cart;
 3. click that line's own control through the click guard, once, never retrying;
 4. compare the result with the intent. The cart writes first read the page the click left behind,
    as it stands: that loads nothing, and the load right after a change is where most of Amazon's
