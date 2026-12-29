@@ -35,6 +35,15 @@ updates:
       semver-major-days: 14
       semver-minor-days: 5
       semver-patch-days: 5
+    ignore:
+      # Playwright 1.66.1 cannot connect to extension builds before 0.7, and a daemon release
+      # installs itself: with it, a computer whose Chrome still has an older build of the
+      # extension loses its browser. Move it by hand once every computer has a new enough one.
+      - dependency-name: "playwright"
+      - dependency-name: "playwright-core"
+      # typescript-eslint supports TypeScript below 6.1 only.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "deps"
       include: scope
