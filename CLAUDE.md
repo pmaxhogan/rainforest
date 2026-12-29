@@ -13,11 +13,13 @@ and the quiet Playwright extension fork.
   tests with coverage, and the Worker suite (`npm run test:worker`, which runs inside workerd)
 - `npm test` - vitest with coverage (excludes `packages/worker`)
 - `npm run test:e2e` - end-to-end suite: the real browser session and flows against the mock
-  storefront in a real Chromium with the quiet extension. Not part of `npm run check`; it skips
-  itself unless the extension build and a free broker port exist (`RAINFOREST_E2E_REQUIRE=1` makes
-  that an error, as CI does; see `.github/workflows/e2e.yml`). About 30 s: the flows' fixed waits
-  are scaled to a tenth against the local storefront (`RAINFOREST_E2E_SETTLE_SCALE=1` runs them at
-  full length; `RAINFOREST_E2E_PATCHED_EXTENSION=1` when another broker already holds the port)
+  storefront in a real Chromium with the quiet extension. Not part of `npm run check`. It builds
+  the extension at the commit pinned in `packages/mock-site/e2e/extension.json` the first time (into
+  `~/.cache/rainforest-e2e`), as CI does, and runs next to a live daemon: when the broker port is
+  taken it uses a copy of the extension with another port. About 30 s: the flows' fixed waits are
+  scaled to a tenth against the local storefront (`RAINFOREST_E2E_SETTLE_SCALE=1` runs them at full
+  length). Playwright and the installed extension have to fit each other: see the ignore entry
+  in `.github/dependabot.yml` before moving either
 - `npm run format` - prettier --write
 - Shipping is a push to `main`, nothing else: `.github/workflows/release.yml` signs and publishes
   the daemon, and Cloudflare Workers Builds deploys the hub (build command `npm run check`, deploy

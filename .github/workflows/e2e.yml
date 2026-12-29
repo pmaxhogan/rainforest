@@ -18,11 +18,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  # The extension fork is built from this pinned public commit (bump deliberately).
-  EXTENSION_REPO: pmaxhogan/playwright-extension-quiet
-  EXTENSION_SHA: f51e147b759a1fd09c0dc382871412e42072d4f0
-
 jobs:
   e2e:
     runs-on: ubuntu-latest
@@ -40,16 +35,9 @@ jobs:
       - name: Install Playwright's Chromium (honors --load-extension)
         run: npx playwright install --with-deps chromium
 
+      # The pin is in packages/mock-site/e2e/extension.json (bump deliberately).
       - name: Build the extension fork at the pinned commit
-        run: |
-          git init -q "$RUNNER_TEMP/ext"
-          cd "$RUNNER_TEMP/ext"
-          git remote add origin "https://github.com/${EXTENSION_REPO}.git"
-          git fetch -q --depth 1 origin "$EXTENSION_SHA"
-          git checkout -q FETCH_HEAD
-          npm ci
-          scripts/build.sh
-          test -f dist/manifest.json
+        run: node scripts/e2e-extension.mjs
 
       # The fork dials a fixed broker port; on a fresh runner nothing holds it.
       - name: Check the broker port is free
@@ -59,6 +47,5 @@ jobs:
       # RAINFOREST_E2E_HEADED=1 and wrap the command in: xvfb-run -a -s "-screen 0 1920x1200x24"
       - name: E2E
         env:
-          RAINFOREST_E2E_EXTENSION_DIR: ${{ runner.temp }}/ext/dist
           RAINFOREST_E2E_REQUIRE: "1"
         run: npm run test:e2e

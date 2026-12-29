@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { request } from "node:https";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import {
@@ -26,6 +26,7 @@ import {
 } from "@rainforest/browser";
 import { RfError, TOOLS, type ToolDef } from "@rainforest/core";
 import { classifyInterstitial } from "@rainforest/parsers";
+import { pinnedExtensionDir } from "../../../scripts/e2e-extension.mjs";
 import type { SessionProvider } from "../../daemon/src/browser-controller.ts";
 import { setSettleScaleForTests } from "../../daemon/src/flows/common.ts";
 import { createRouter } from "../../daemon/src/flows/index.ts";
@@ -45,10 +46,11 @@ import { makeEphemeralCert } from "./tls.ts";
  * trusted by its public key hash. The production URL policy is untouched: the flows still
  * navigate to `https://www.amazon.com/...` and the rails see exactly that.
  *
- * The extension fork dials a FIXED broker port. When that port is taken (another tool's
- * broker on a developer machine), the suite skips: it never touches whatever holds it.
- * Set RAINFOREST_E2E_PATCHED_EXTENSION=1 to run anyway against a temporary COPY of the
- * extension build whose port constant is rewritten to an ephemeral one.
+ * The extension is one pinned build (scripts/e2e-extension.mjs), never whatever build the
+ * computer happens to have. It dials a FIXED broker port. When that port is taken (the
+ * daemon of the person running the suite), the suite never touches whatever holds it: it
+ * runs against a temporary COPY of the build whose port constant is rewritten to an
+ * ephemeral one. RAINFOREST_E2E_PATCHED_EXTENSION=1 asks for the copy in any case.
  */
 
 export const STOREFRONT_HOST = "www.amazon.com";
@@ -137,8 +139,8 @@ export function extensionIdFromKey(keyBase64: string): string {
 export function defaultExtensionDir(): string | null {
   const fromEnv = process.env.RAINFOREST_E2E_EXTENSION_DIR;
   if (fromEnv) return fromEnv;
-  const local = join(homedir(), "code", "playwright-extension-quiet", "dist");
-  return existsSync(join(local, "manifest.json")) ? local : null;
+  const pinned = join(pinnedExtensionDir(), "dist");
+  return existsSync(join(pinned, "manifest.json")) ? pinned : null;
 }
 
 function filesUnder(dir: string): string[] {
@@ -392,7 +394,7 @@ async function tryStart(options: HarnessOptions): Promise<HarnessStart> {
   if (!extensionSource)
     return {
       ok: false,
-      skip: "no build of the quiet extension fork found (set RAINFOREST_E2E_EXTENSION_DIR)",
+      skip: "the pinned build of the extension is missing: run `node scripts/e2e-extension.mjs`",
     };
   const manifest = JSON.parse(readFileSync(join(extensionSource, "manifest.json"), "utf8")) as {
     key?: string;
@@ -400,24 +402,28 @@ async function tryStart(options: HarnessOptions): Promise<HarnessStart> {
   if (!manifest.key)
     return { ok: false, skip: "the extension build has no manifest key, so its id is not stable" };
   const extensionId = extensionIdFromKey(manifest.key);
-  const patched = process.env.RAINFOREST_E2E_PATCHED_EXTENSION === "1";
+  let patched = process.env.RAINFOREST_E2E_PATCHED_EXTENSION === "1";
   const log: string[] = [];
-  const broker = new EmbeddedBroker({
-    port: patched ? 0 : EXTENSION_BROKER_PORT,
-    allowedExtensionIds: [extensionId],
-    log: (line) => log.push(line),
-  });
+  const makeBroker = (): EmbeddedBroker =>
+    new EmbeddedBroker({
+      port: patched ? 0 : EXTENSION_BROKER_PORT,
+      allowedExtensionIds: [extensionId],
+      log: (line) => log.push(line),
+    });
+  let broker = makeBroker();
   try {
     // Binding is the only probe: nothing is sent to, or done to, a process holding the port.
     await broker.listen();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
-      return {
-        ok: false,
-        skip: `port ${EXTENSION_BROKER_PORT} is already in use (another broker owns it); the extension fork dials that fixed port, so the E2E suite is skipped. Set RAINFOREST_E2E_PATCHED_EXTENSION=1 to run against a port-patched temporary copy of the extension.`,
-      };
-    }
-    throw error;
+    if (patched || (error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+    // Somebody's own daemon holds the port, as on any computer that runs one. A port-patched
+    // copy of the extension tests the same thing. A CI runner has no daemon: there, a held
+    // port means the runner is not what it should be.
+    if (process.env.RAINFOREST_E2E_REQUIRE === "1")
+      return { ok: false, skip: `port ${EXTENSION_BROKER_PORT} is already in use` };
+    patched = true;
+    broker = makeBroker();
+    await broker.listen();
   }
   const cleanups: (() => Promise<void> | void)[] = [() => broker.close()];
   const cleanup = async (): Promise<void> => {
