@@ -268,7 +268,12 @@ if (!start.ok) {
       await h.reset();
     });
 
-    type Write = { changed: boolean; before: CartView; after: CartView };
+    type Write = {
+      changed: boolean;
+      verified_by: "page" | "cart";
+      before: CartView;
+      after: CartView;
+    };
     type CartView = {
       active: { item_id: string; asin: string | null }[];
       saved: { item_id: string; asin: string | null }[];
@@ -284,8 +289,11 @@ if (!start.ok) {
     it("remove_from_cart", async () => {
       const cart = await ids();
       const target = cart.active[0]!;
+      const mark = h.log.length;
       const r = (await h.call("remove_from_cart", { item_id: target.item_id })) as Write;
-      expect(r.changed).toBe(true);
+      expect(r).toMatchObject({ changed: true, verified_by: "page" });
+      // One load to find the line; the result was read from the page it left behind.
+      expect(h.log.slice(mark).filter((l) => l.startsWith("goto "))).toHaveLength(1);
       expect(r.before.active.map((i) => i.asin)).toContain(target.asin);
       expect(r.after.active.map((i) => i.asin)).not.toContain(target.asin);
       expect((await h.state()).session!.cart.active.map((i) => i.item_id)).not.toContain(
@@ -293,15 +301,41 @@ if (!start.ok) {
       );
     });
 
+    it("a click that changes nothing is found out by loading the cart, once", async () => {
+      const cart = await ids();
+      const target = cart.active[0]!;
+      const ignoreWrites = /\/cart(\/|\?|$)/;
+      await h.session.run((ctx) =>
+        ctx.page.route(ignoreWrites, (route) =>
+          route.request().method() === "POST"
+            ? route.fulfill({ status: 200, json: { ok: true, message: "" } })
+            : route.fallback(),
+        ),
+      );
+      try {
+        const mark = h.log.length;
+        const err = await expectRefusal(
+          () => h.call("remove_from_cart", { item_id: target.item_id }),
+          "internal",
+        );
+        expect(err.payload.message).toMatch(/did not take effect/);
+        expect(err.payload.details).toMatchObject({ verified_by: "cart" });
+        expect(h.log.slice(mark).filter((l) => l.startsWith("goto "))).toHaveLength(2);
+        expect((await ids()).active).toHaveLength(cart.active.length);
+      } finally {
+        await h.session.run((ctx) => ctx.page.unroute(ignoreWrites));
+      }
+    });
+
     it("save_for_later then move_to_cart", async () => {
       const cart = await ids();
       const target = cart.active[1]!;
       const saved = (await h.call("save_for_later", { item_id: target.item_id })) as Write;
-      expect(saved.changed).toBe(true);
+      expect(saved).toMatchObject({ changed: true, verified_by: "page" });
       expect(saved.after.saved.map((i) => i.asin)).toContain(target.asin);
       expect((await h.state()).session!.cart.saved.map((i) => i.asin)).toContain(target.asin);
       const back = (await h.call("move_to_cart", { item_id: target.item_id })) as Write;
-      expect(back.changed).toBe(true);
+      expect(back).toMatchObject({ changed: true, verified_by: "page" });
       expect(back.after.active.map((i) => i.asin)).toContain(target.asin);
       expect((await h.state()).session!.cart.saved.map((i) => i.asin)).not.toContain(target.asin);
     });
@@ -342,12 +376,63 @@ if (!start.ok) {
       const r = (await h.call("add_to_cart", { offer_id: o.pinned_offer!.offer_id })) as {
         changed: boolean;
         added: { asin: string } | null;
+        cart_count: { before: number; after: number };
       };
       expect(r.changed).toBe(true);
       expect(r.added?.asin).toBe("B0FAKE0001");
       expect(await quantityOf("B0FAKE0001")).toBe(2);
       const st = await h.state();
       expect(st.traps).toEqual([]);
+      // The panel's own notice and the header's count settled it: the cart was never
+      // loaded, and the product page get_buying_options left open was used again.
+      expect(r).toMatchObject({ verified_by: "page", after: null });
+      expect(r.cart_count.after).toBe(r.cart_count.before + 1);
+      const gets = st.hits.filter((x) => x.method === "GET").map((x) => x.path);
+      expect(gets.filter((x) => x.startsWith("/gp/cart"))).toEqual([]);
+      expect(gets.filter((x) => x === "/dp/B0FAKE0001")).toHaveLength(2 + 1);
+    });
+
+    it("add_to_cart reads the cart when the page contradicts itself, and believes the cart", async () => {
+      const o = await options("B0FAKE0001");
+      await h.session.run(async (ctx) => {
+        // The panel will say "Added", but nothing reaches the cart: the count stands still.
+        await ctx.page.route("**/cart/add-to-cart/**", (route) =>
+          route.fulfill({ status: 200, json: { ok: true, message: "Added to Cart" } }),
+        );
+      });
+      try {
+        const err = await expectRefusal(
+          () => h.call("add_to_cart", { offer_id: o.pinned_offer!.offer_id }),
+          "internal",
+        );
+        expect(err.payload.details).toMatchObject({ verified_by: "cart" });
+        const gets = (await h.state()).hits.filter((x) => x.method === "GET");
+        expect(gets.filter((x) => x.path.startsWith("/gp/cart"))).toHaveLength(1);
+        expect(h.log.some((l) => /^add unclear at .*after notice=added count=\d+$/.test(l))).toBe(
+          true,
+        );
+      } finally {
+        await h.session.run((ctx) => ctx.page.unroute("**/cart/add-to-cart/**"));
+      }
+    });
+
+    it("add_to_cart says so when the panel refuses the offer", async () => {
+      const o = await options("B0FAKE0001");
+      await h.session.run(async (ctx) => {
+        await ctx.page.route("**/cart/add-to-cart/**", (route) =>
+          route.fulfill({ status: 400, json: { ok: false, message: "Not available." } }),
+        );
+      });
+      try {
+        const err = await expectRefusal(
+          () => h.call("add_to_cart", { offer_id: o.pinned_offer!.offer_id }),
+          "internal",
+        );
+        expect(err.payload.details).toMatchObject({ write: "refused" });
+        expect(await quantityOf("B0FAKE0001")).toBe(1);
+      } finally {
+        await h.session.run((ctx) => ctx.page.unroute("**/cart/add-to-cart/**"));
+      }
     });
 
     it("add_to_cart refuses an offer with unacknowledged flags and adds nothing", async () => {
@@ -422,6 +507,8 @@ if (!start.ok) {
       })) as { changed: boolean; declined_upsells: string[] };
       expect(r.changed).toBe(true);
       expect(r.declined_upsells.length).toBeGreaterThan(0);
+      // The upsell hid the panel's notice; the count in the header was enough.
+      expect(r).toMatchObject({ verified_by: "page", added: { asin: "B0FAKE000A" } });
       expect(await quantityOf("B0FAKE00P1")).toBe(0);
     });
 

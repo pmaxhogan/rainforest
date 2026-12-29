@@ -57,6 +57,38 @@ export async function loadCart(page: PageContext): Promise<CartPage> {
   return result.data;
 }
 
+/** How often the page is looked at before the cart is loaded again, and how far apart. */
+const LOOKS = 2;
+const LOOK_GAP_MS = 1500;
+
+/**
+ * The cart after a click on the cart page. The page updates itself in place, so it is read
+ * as it stands first, which loads nothing: the load right after a change is where most of
+ * Amazon's checks came up. Only when the page does not show the change that was meant is
+ * the cart loaded again, and that load then decides.
+ */
+async function cartAfter(
+  page: PageContext,
+  done: (after: CartPage) => boolean,
+): Promise<{ after: CartPage; verified_by: "page" | "cart" }> {
+  for (let look = 0; look < LOOKS; look++) {
+    if (look > 0) await settle(LOOK_GAP_MS);
+    const capture = await readBack(() => page.capture("cart"));
+    let shown: CartPage | null = null;
+    try {
+      shown = parseCart(capture).data;
+    } catch {
+      // A page in the middle of an update may not parse; look again, or load it.
+    }
+    if (shown && done(shown)) {
+      page.note("the page shows the change; the cart was not loaded again");
+      return { after: shown, verified_by: "page" };
+    }
+  }
+  page.note("the page does not show the change; loading the cart");
+  return { after: await readBack(() => loadCart(page)), verified_by: "cart" };
+}
+
 function find(cart: CartPage, itemId: string, list: "active" | "saved"): CartItem {
   const items = list === "active" ? cart.active_items : cart.saved_items;
   const item = items.find((i) => i.item_id === itemId);
@@ -80,7 +112,7 @@ function find(cart: CartPage, itemId: string, list: "active" | "saved"): CartIte
 const ITEM_ID = /^[A-Za-z0-9-]{8,64}$/;
 
 /**
- * One cart-line action: read, click the line's own control, read again, compare.
+ * One cart-line action: read, click the line's own control, look at the result, compare.
  * `verify` decides whether the observed after-state matches the intent.
  */
 async function lineAction(
@@ -108,8 +140,9 @@ async function lineAction(
       name: new RegExp(`^submit\\.${spec.control}\\.${itemId}$`),
     });
     await settle(2500);
-    const after = await readBack(() => loadCart(page));
+    const { after, verified_by } = await cartAfter(page, (now) => spec.verify(before, now, item));
     const result = {
+      verified_by,
       before: cartState(before),
       after: cartState(after),
       item: { item_id: item.item_id, asin: item.asin, title: item.title },
@@ -170,7 +203,7 @@ export const MAX_QUANTITY_STEPS = 20;
 
 /**
  * Change a cart line's quantity with the line's own stepper, one click per unit, then
- * re-read the cart. Never goes below 1 (the stepper's last decrement deletes the line;
+ * check the cart. Never goes below 1 (the stepper's last decrement deletes the line;
  * use remove_from_cart for that).
  */
 export const setCartQuantity: Flow = async (args, ctx) => {
@@ -249,9 +282,16 @@ export const setCartQuantity: Flow = async (args, ctx) => {
       clearCaptureCache();
     }
     await settle(1500);
-    const after = await readBack(() => loadCart(page));
-    const now = after.active_items.find((i) => i.item_id === itemId)?.quantity ?? null;
-    const result = { before: cartState(before), after: cartState(after), item: describe };
+    const quantityIn = (cart: CartPage): number | null =>
+      cart.active_items.find((i) => i.item_id === itemId)?.quantity ?? null;
+    const { after, verified_by } = await cartAfter(page, (cart) => quantityIn(cart) === target);
+    const now = quantityIn(after);
+    const result = {
+      verified_by,
+      before: cartState(before),
+      after: cartState(after),
+      item: describe,
+    };
     if (now !== target) {
       throw new RfError(
         "internal",

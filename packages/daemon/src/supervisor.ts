@@ -210,7 +210,9 @@ export function createSupervisor(deps: SupervisorDeps): Supervisor {
         : {}),
       ...(pacing ? { loads_left: pacing.loads_left } : {}),
     });
-    if (!executed.ok) {
+    // What the browser did: for every failure, and for every write, because how the site
+    // answers a change is only ever seen then.
+    if (!executed.ok || def?.kind === "write") {
       try {
         const trace = services.browser.trace?.(started) ?? [];
         if (trace.length > 0) log.info("call trace", { id: call.id, tool: call.tool, trace });

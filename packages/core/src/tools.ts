@@ -454,8 +454,8 @@ export const TOOLS: readonly ToolDef[] = [
     pacing: "cart",
     description:
       "Add ONE specific offer to the cart, always in two steps: offer_id must come from get_buying_options. " +
-      "Costs 4 page loads, checked before anything is touched: when they do not fit it adds nothing and fails with " +
-      "throttled, and retry_after_s is the exact wait (the message says so if the offer_id will have expired by then). " +
+      "Costs 1 page load right after get_buying_options for the same item, else 2, and needs room for one more: " +
+      "when they do not fit it adds nothing and fails with throttled, and retry_after_s is the exact wait (the message says so if the offer_id will have expired by then). " +
       'If an error has details.write "unverified", the control was already clicked and only the check afterwards ' +
       "failed: the item may be in the cart, so read it with get_cart before trying again. " +
       "Adds nothing and fails with needs_choice (details.reason) when the offer is gone (offer_gone), its price or " +
@@ -463,9 +463,11 @@ export const TOOLS: readonly ToolDef[] = [
       "carries flags not all listed in `acknowledge` (flags; details list the flags and up to 8 alternatives). " +
       "Adds exactly one unit: quantity above 1 is not applied yet (set_cart_quantity changes the quantity afterwards), and coupon clipping is not implemented yet. " +
       "purchase_type subscribe_and_save is always refused with blocked_by_policy, because a subscription is a " +
-      "recurring order; use show_on_screen to finish one by hand. Result: {changed, before, after, added, " +
-      "acknowledged_flags, declined_upsells, quantity_note}: before/after are cart states, added is the cart line " +
-      "(its item_id works with the cart tools), acknowledged_flags the flags the offer carried, declined_upsells " +
+      "recurring order; use show_on_screen to finish one by hand. Result: {changed, verified_by, cart_count, " +
+      "added, after, acknowledged_flags, declined_upsells, quantity_note}: verified_by page means the site itself " +
+      "showed the add and nothing more needs checking (after and added.item_id are then null; get_cart has the " +
+      "item_id), verified_by cart means the cart was read (after is its state, added the line), cart_count is " +
+      "{before, after}, acknowledged_flags the flags the offer carried, declined_upsells " +
       "the protection-plan or add-on prompts the flow answered with no, quantity_note is set when quantity was " +
       "above 1.",
     input: z.object({
@@ -495,7 +497,7 @@ export const TOOLS: readonly ToolDef[] = [
     pacing: "cart",
     description:
       "Set the quantity of a cart item (item_id from get_cart) with the line's own quantity stepper, one click " +
-      "per unit, then re-read the cart. At most 20 units of change per call (a larger jump fails with " +
+      "per unit, then check the cart. At most 20 units of change per call (a larger jump fails with " +
       "invalid_arguments), and never below 1: use remove_from_cart to remove the item. Returns {changed, " +
       "before, after, item}: changed is false when the quantity already matches (nothing is clicked), " +
       "before/after are cart states, item is the cart line.",

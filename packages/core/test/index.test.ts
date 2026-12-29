@@ -156,7 +156,8 @@ describe("tool descriptions tell the truth", () => {
     expect(d).not.toContain("Never subscribes unless");
     for (const field of [
       "changed",
-      "before",
+      "verified_by",
+      "cart_count",
       "after",
       "added",
       "acknowledged_flags",

@@ -9,7 +9,7 @@ import { product } from "./catalog.ts";
 import { renderAod } from "./pages/aod.ts";
 import { renderCart } from "./pages/cart.ts";
 import { renderHome } from "./pages/home.ts";
-import { SERVICE_WORKER_JS, SERVICE_WORKER_PATH } from "./pages/layout.ts";
+import { SERVICE_WORKER_JS, SERVICE_WORKER_PATH, CART_COUNT } from "./pages/layout.ts";
 import {
   renderCreateListPopover,
   renderEditItemPopover,
@@ -96,6 +96,9 @@ interface Ctx {
   wantsJson: boolean;
 }
 
+/** The units in the cart of the session a response belongs to, for the page header. */
+const cartCounts = new WeakMap<ServerResponse, () => number>();
+
 function send(
   res: ServerResponse,
   status: number,
@@ -105,7 +108,7 @@ function send(
   res.statusCode = status;
   res.setHeader("content-type", type);
   res.setHeader("cache-control", "no-store");
-  res.end(body);
+  res.end(body.replaceAll(CART_COUNT, () => String(cartCounts.get(res)?.() ?? 0)));
 }
 
 function redirect(res: ServerResponse, location: string, status = 302): void {
@@ -194,6 +197,7 @@ function mockFlag(ctx: Ctx): boolean {
 
 async function route(ctx: Ctx): Promise<void> {
   const { path, method, url, session, res } = ctx;
+  cartCounts.set(res, () => session.active.reduce((n, line) => n + line.quantity, 0));
 
   // ---- traps: recorded on every hit, whatever the method
   if (/^\/gp\/buy(\/|$)/i.test(path) || /^\/checkout(\/|$)/i.test(path)) {

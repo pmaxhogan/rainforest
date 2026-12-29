@@ -132,20 +132,20 @@ is what falls short, when it is not the caps across classes.
 
 What each tool costs in page loads:
 
-| Tool                                                                               | Loads                                                                    |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `search`, `get_cart`, the order, subscription, history and list reads              | 1                                                                        |
-| `get_product`, `get_variants`, `get_media`, `get_review_summary`                   | 1 for the first of them on an ASIN, then 0 for two minutes (shared page) |
-| `get_buying_options`                                                               | 2, or 1 right after a product read of the same ASIN                      |
-| `get_reviews`                                                                      | 1, plus 1 per page after the first                                       |
-| `add_to_cart`                                                                      | 4                                                                        |
-| `remove_from_cart`, `save_for_later`, `move_to_cart`, `delete_saved_item`          | 2                                                                        |
-| `set_cart_quantity`                                                                | 2, plus 1 for each step that has to be read back                         |
-| the list writes                                                                    | 2 to 4                                                                   |
-| `show_on_screen`, `list_browsers`, `select_browser`, `get_status`, `get_audit_log` | 0                                                                        |
+| Tool                                                                               | Loads                                                                                                       |
+| ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `search`, `get_cart`, the order, subscription, history and list reads              | 1                                                                                                           |
+| `get_product`, `get_variants`, `get_media`, `get_review_summary`                   | 1 for the first of them on an ASIN, then 0 for two minutes (shared page)                                    |
+| `get_buying_options`                                                               | 2, or 1 right after a product read of the same ASIN                                                         |
+| `get_reviews`                                                                      | 1, plus 1 per page after the first                                                                          |
+| `add_to_cart`                                                                      | 1 right after `get_buying_options` for the same ASIN, else 2; plus 1 when the page does not show the result |
+| `remove_from_cart`, `save_for_later`, `move_to_cart`, `delete_saved_item`          | 1, plus 1 when the page does not show the result                                                            |
+| `set_cart_quantity`                                                                | 1, plus 1 when the page does not show the result, plus 1 for each step that has to be read back             |
+| the list writes                                                                    | 2 to 4                                                                                                      |
+| `show_on_screen`, `list_browsers`, `select_browser`, `get_status`, `get_audit_log` | 0                                                                                                           |
 
 With the default caps a task that needs more than 16 loads waits out the 10 minute window between
-bursts: one search plus two cart adds (1 + 2 + 4 loads, then 2 + 4) is 13.
+bursts: one search plus two cart adds (1 + 2 + 1 loads, then 2 + 1) is 7.
 
 | Class           | Per hour | Per day | Used by                                                                                                                                                                |
 | --------------- | -------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -845,21 +845,24 @@ pacing class, which is also the class the registry names.
 ### `add_to_cart`
 
 > Add ONE specific offer to the cart, always in two steps: offer_id must come from
-> get_buying_options. Costs 4 page loads, checked before anything is touched: when they do not fit
-> it adds nothing and fails with throttled, and retry_after_s is the exact wait (the message says so
-> if the offer_id will have expired by then). If an error has details.write "unverified", the
-> control was already clicked and only the check afterwards failed: the item may be in the cart, so
-> read it with get_cart before trying again. Adds nothing and fails with needs_choice
-> (details.reason) when the offer is gone (offer_gone), its price or seller changed (price_changed,
-> seller_changed), it is out of stock (out_of_stock, never addable), or it carries flags not all
-> listed in `acknowledge` (flags; details list the flags and up to 8 alternatives). Adds exactly one
-> unit: quantity above 1 is not applied yet (set_cart_quantity changes the quantity afterwards), and
-> coupon clipping is not implemented yet. purchase_type subscribe_and_save is always refused with
-> blocked_by_policy, because a subscription is a recurring order; use show_on_screen to finish one
-> by hand. Result: {changed, before, after, added, acknowledged_flags, declined_upsells,
-> quantity_note}: before/after are cart states, added is the cart line (its item_id works with the
-> cart tools), acknowledged_flags the flags the offer carried, declined_upsells the protection-plan
-> or add-on prompts the flow answered with no, quantity_note is set when quantity was above 1.
+> get_buying_options. Costs 1 page load right after get_buying_options for the same item, else 2,
+> and needs room for one more: when they do not fit it adds nothing and fails with throttled, and
+> retry_after_s is the exact wait (the message says so if the offer_id will have expired by then).
+> If an error has details.write "unverified", the control was already clicked and only the check
+> afterwards failed: the item may be in the cart, so read it with get_cart before trying again.
+> Adds nothing and fails with needs_choice (details.reason) when the offer is gone (offer_gone),
+> its price or seller changed (price_changed, seller_changed), it is out of stock (out_of_stock,
+> never addable), or it carries flags not all listed in `acknowledge` (flags; details list the
+> flags and up to 8 alternatives). Adds exactly one unit: quantity above 1 is not applied yet
+> (set_cart_quantity changes the quantity afterwards), and coupon clipping is not implemented yet.
+> purchase_type subscribe_and_save is always refused with blocked_by_policy, because a
+> subscription is a recurring order; use show_on_screen to finish one by hand. Result: {changed,
+> verified_by, cart_count, added, after, acknowledged_flags, declined_upsells, quantity_note}:
+> verified_by page means the site itself showed the add and nothing more needs checking (after and
+> added.item_id are then null; get_cart has the item_id), verified_by cart means the cart was read
+> (after is its state, added the line), cart_count is {before, after}, acknowledged_flags the
+> flags the offer carried, declined_upsells the protection-plan or add-on prompts the flow
+> answered with no, quantity_note is set when quantity was above 1.
 
 Kind: runs on a computer; changes state; pacing: cart.
 
@@ -872,11 +875,15 @@ Kind: runs on a computer; changes state; pacing: cart.
 | `clip_coupon`   | boolean                          | no       | Not implemented yet; ignored                     |
 | `acknowledge`   | array of flags                   | no       | Flags to accept; see Two-step cart adds          |
 
-**Result.** Implemented. On success `{ changed: true, before, after, added, acknowledged_flags,
-declined_upsells, quantity_note? }`: `before` and `after` are compact cart states (active lines with
-`item_id`, `asin`, `title`, `quantity` and `price`; saved lines; subtotal), `added` is the cart line
-for that ASIN, `acknowledged_flags` the flags the offer carried and the caller accepted, and
-`declined_upsells` the protection-plan or add-on prompts the flow answered with "no thanks".
+**Result.** Implemented. On success `{ changed: true, verified_by, cart_count, added, after,
+acknowledged_flags, declined_upsells, quantity_note? }`. `verified_by` is `page` when the site itself
+showed the add (the offer's own "Added" notice, or the cart count in the page header one higher than
+before): then `after` and `added.item_id` are null, and `get_cart` has the item id when it is needed.
+It is `cart` when the page did not settle it and the cart was read: then `after` is the compact cart
+state (active lines with `item_id`, `asin`, `title`, `quantity` and `price`; saved lines; subtotal)
+and `added` the cart line for that ASIN. `cart_count` is `{ before, after }` as the page header shows
+it, null where it shows no plain number. `declined_upsells` are the protection-plan or add-on prompts
+the flow answered with "no thanks".
 `acknowledged_flags` lists every flag the offer carried (all of them were in `acknowledge`, or the
 call would have failed) and `quantity_note` is present only when `quantity` was above 1. When the
 offer cannot be added as asked the call fails with `needs_choice` and nothing is added; its
@@ -906,26 +913,30 @@ offer cannot be added as asked the call fails with `needs_choice` and nothing is
   `"unverified"` and a message saying the control had already been clicked. The item may be in
   the cart: read it with `get_cart` before trying again, or the retry adds a second one. Every
   write tool does this for its read-back.
-- **Four page loads, all or nothing.** The flow reads the cart, loads the product page, opens its
-  offers panel and reads the cart again. If the four do not fit the pacing budget, and will not
-  within a minute, it adds nothing
-  and fails with `throttled`; `retry_after_s` is the time until all four fit, and the message says
-  so when the offer id will have expired by then (get a new one from `get_buying_options` first).
+- **Few page loads, all or nothing.** The flow opens the offers panel from the product page (which
+  the tab usually still shows after `get_buying_options`) and does not load the cart when the page
+  shows the result: the load right after a change is where most of Amazon's checks came up. It still
+  needs room for reading the cart once. If the loads do not fit the pacing budget, and will not
+  within a minute, it adds nothing and fails with `throttled`; `retry_after_s` is the time until all
+  of them fit, and the message says so when the offer id will have expired by then (get a new one
+  from `get_buying_options` first).
 - **`clip_coupon` is planned.** It is accepted and ignored.
 
-The flow first checks that its four page loads fit the pacing budget (otherwise `throttled`). It then
-reads the cart, loads the product page, then navigates from inside that page to the all-offers panel (a direct jump to the panel URL draws a challenge), re-reads the offers from that panel,
+The flow first checks that its page loads fit the pacing budget (otherwise `throttled`). It then
+loads the product page unless the tab still shows it, then navigates from inside that page to the all-offers panel (a direct jump to the panel URL draws a challenge), re-reads the offers from that panel,
 finds the one the token was made for (by seller, condition and price), and refuses with
 `needs_choice` when it is gone (`offer_gone`), its price or seller changed (`price_changed`,
 `seller_changed`), it is out of stock (`out_of_stock`), or it carries flags that were not
 acknowledged (`flags`). `details` holds the reason, the flags and up to 8 alternatives. Only then
 does it click that offer's own Add to Cart control through the click guard, once and never
-retried, answers any upsell with its decline control, reads the cart again and fails with
-`internal` (observed state attached) if the cart did not grow by exactly one unit of that ASIN.
+retried, answers any upsell with its decline control, and looks for the result on the page. When the
+page does not settle it, the flow reads the cart and fails with `internal` (observed state attached)
+if the count did not grow by exactly one. `details.write` is `refused` when the panel itself says the
+item was not added.
 
 ### `set_cart_quantity`
 
-> Set the quantity of a cart item (item_id from get_cart) with the line's own quantity stepper, one click per unit, then re-read the cart. At most 20 units of change per call (a larger jump fails with invalid_arguments), and never below 1: use remove_from_cart to remove the item. Returns {changed, before, after, item}: changed is false when the quantity already matches (nothing is clicked), before/after are cart states, item is the cart line.
+> Set the quantity of a cart item (item_id from get_cart) with the line's own quantity stepper, one click per unit, then check the cart. At most 20 units of change per call (a larger jump fails with invalid_arguments), and never below 1: use remove_from_cart to remove the item. Returns {changed, before, after, item}: changed is false when the quantity already matches (nothing is clicked), before/after are cart states, item is the cart line.
 
 Kind: runs on a computer; changes state; pacing: cart.
 
@@ -973,7 +984,7 @@ current state is attached), `blocked_by_policy`, `needs_human`, `throttled`,
 `layout_unrecognized`, `internal`, `timeout`.
 
 **Notes.** Marked destructive in the MCP annotations. The flow checks that two page loads fit the pacing budget, reads the cart,
-clicks that line's own control through the click guard, waits, reads the cart again and fails with
+clicks that line's own control through the click guard, waits, looks at the page it left behind (`verified_by: page`), loads the cart again only when that page does not show the change (`verified_by: cart`), and fails with
 `internal` (observed state attached) unless the line is gone from the active cart and its ASIN is not there any more. `item_id` comes from `get_cart` and is
 checked against `^[A-Za-z0-9-]{8,64}$`.
 
@@ -997,7 +1008,7 @@ current state is attached), `blocked_by_policy`, `needs_human`, `throttled`,
 `layout_unrecognized`, `internal`, `timeout`.
 
 **Notes.** Moves the line to the Saved for later section. The flow checks that two page loads fit the pacing budget, reads the cart,
-clicks that line's own control through the click guard, waits, reads the cart again and fails with
+clicks that line's own control through the click guard, waits, looks at the page it left behind (`verified_by: page`), loads the cart again only when that page does not show the change (`verified_by: cart`), and fails with
 `internal` (observed state attached) unless the ASIN left the active cart and is now in Saved for later. `item_id` comes from `get_cart` and is
 checked against `^[A-Za-z0-9-]{8,64}$`.
 
@@ -1021,7 +1032,7 @@ current state is attached), `blocked_by_policy`, `needs_human`, `throttled`,
 `layout_unrecognized`, `internal`, `timeout`.
 
 **Notes.** Moves a Saved for later line back into the cart. The flow checks that two page loads fit the pacing budget, reads the cart,
-clicks that line's own control through the click guard, waits, reads the cart again and fails with
+clicks that line's own control through the click guard, waits, looks at the page it left behind (`verified_by: page`), loads the cart again only when that page does not show the change (`verified_by: cart`), and fails with
 `internal` (observed state attached) unless the ASIN is in the active cart and no longer in Saved for later. `item_id` comes from `get_cart` and is
 checked against `^[A-Za-z0-9-]{8,64}$`.
 
@@ -1045,7 +1056,7 @@ current state is attached), `blocked_by_policy`, `needs_human`, `throttled`,
 `layout_unrecognized`, `internal`, `timeout`.
 
 **Notes.** Marked destructive in the MCP annotations. The flow checks that two page loads fit the pacing budget, reads the cart,
-clicks that line's own control through the click guard, waits, reads the cart again and fails with
+clicks that line's own control through the click guard, waits, looks at the page it left behind (`verified_by: page`), loads the cart again only when that page does not show the change (`verified_by: cart`), and fails with
 `internal` (observed state attached) unless the saved line is gone. `item_id` comes from `get_cart` and is
 checked against `^[A-Za-z0-9-]{8,64}$`.
 

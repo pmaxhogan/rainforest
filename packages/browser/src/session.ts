@@ -112,6 +112,8 @@ export interface PageContext {
    * the flow then refuses with the time to retry after.
    */
   waitForPacing(waitMs: number, why: string): Promise<boolean>;
+  /** Add a line to the call's trace. Paths and states only, never page text. */
+  note(line: string): void;
   /** The automation tab, for typed flows. Never use it to navigate around the rails. */
   page: Page;
   guard: Guard;
@@ -449,6 +451,7 @@ export class BrowserSession {
       capture: (kind) => this.#capture(page, kind),
       fetchFragment: (pathAndQuery, type) => this.#fetchFragment(page, pathAndQuery, type),
       waitForPacing: (waitMs, why) => this.#pacing().wait(waitMs, why),
+      note: (line) => this.#options.log?.(line.slice(0, 300)),
     };
   }
 

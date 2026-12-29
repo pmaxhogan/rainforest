@@ -221,7 +221,10 @@ being read back:
 2. read the cart or list, and find the exact line the caller named (otherwise `not_found` with the
    observed state);
 3. click that line's own control through the click guard, once, never retrying;
-4. read the cart or list again and compare with the intent; if it does not match, fail with
+4. compare the result with the intent. The cart writes first read the page the click left behind,
+   as it stands: that loads nothing, and the load right after a change is where most of Amazon's
+   checks came up. Only when that page does not show the change is the cart loaded again (the list
+   writes always load the list again). If the result does not match, fail with
    `internal` and attach the observed state.
 
 `add_to_cart` adds an offer re-check. The caller holds an opaque offer id minted by
@@ -234,7 +237,8 @@ origin), finds the same offer (by
 seller, condition and price), and refuses with `needs_choice` if it is gone, changed price or
 seller, is out of stock or carries a flag that was not acknowledged. It then clicks that offer's
 own Add to Cart control, answers any protection-plan or add-on prompt with its decline control,
-and verifies the cart grew by exactly one unit. It never subscribes: Subscribe & Save is refused
+and verifies the add by the panel's own notice and the cart count in the page header, reading the
+cart only when those do not settle it. It never subscribes: Subscribe & Save is refused
 (a subscription is a recurring order) and the caller is pointed at `show_on_screen`.
 
 `show_on_screen` is the hand-off. It builds the URL from a typed target, opens it in a normal tab
@@ -506,8 +510,8 @@ runs the bundle on Linux, macOS and Windows.
   never contacted; the production URL policy is untouched. It checks reads, writes against the
   mock's state, and the rails (checkout navigation refused before any request, a redirect into
   checkout blocked at the network layer with zero hits on the trap, friction pages returning
-  `needs_human` with a cool-down, the service-worker bypass, pacing gaps). It skips when no
-  extension build or no free broker port is available, unless `RAINFOREST_E2E_REQUIRE=1`; it is
+  `needs_human` with a cool-down, the service-worker bypass, pacing gaps). It
+  builds the extension at a pinned commit by itself and runs next to a live daemon; it is
   informational in CI, not part of `npm run check` and not a release gate.
 
 ## Files on the computer

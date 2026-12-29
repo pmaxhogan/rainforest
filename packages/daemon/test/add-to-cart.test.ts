@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { RfError } from "@rainforest/core";
 import type { Offer, OffersData } from "@rainforest/parsers";
-import { decideAdd } from "../src/flows/add-to-cart.ts";
+import { decideAdd, judgeAdd } from "../src/flows/add-to-cart.ts";
 import type { OfferSnapshot } from "../src/flows/offer-token.ts";
 
 const NOW = Date.parse("2026-01-10T18:00:00Z");
@@ -131,5 +131,41 @@ describe("decideAdd", () => {
     expect(
       reason(() => decideAdd({ ...base, current: used, data: usedData, acknowledge: flags })),
     ).toBe("allowed");
+  });
+});
+
+describe("what the page says after the click", () => {
+  const before = { added: false, not_added: false, count: 3 };
+
+  test.each([
+    ["the notice and the count", before, { added: true, not_added: false, count: 4 }],
+    ["the count alone", before, { added: false, not_added: false, count: 4 }],
+    ["the notice, with a count that is no number", before, { ...before, added: true, count: null }],
+    ["the first item in the cart", { ...before, count: 0 }, { ...before, count: 1 }],
+  ])("%s says added", (_name, was, now) => {
+    expect(judgeAdd(was, now)).toBe("added");
+  });
+
+  test.each([
+    ["nothing yet", before, before],
+    ["a notice without the count", before, { added: true, not_added: false, count: 3 }],
+    ["a count that jumped", before, { added: true, not_added: false, count: 5 }],
+    ["a count that fell", before, { added: false, not_added: false, count: 2 }],
+    ["no sign of any kind", before, { added: false, not_added: false, count: null }],
+    ["a count with nothing to compare", { ...before, count: null }, { ...before, count: 4 }],
+    [
+      "a notice that was there all along",
+      { ...before, added: true },
+      { added: true, not_added: false, count: 3 },
+    ],
+    ["both notices at once", before, { added: true, not_added: true, count: 4 }],
+  ])("%s settles nothing", (_name, was, now) => {
+    expect(judgeAdd(was, now)).toBe("unclear");
+  });
+
+  test("a refusal needs the offer's own notice, new since the click", () => {
+    const no = { added: false, not_added: true, count: 3 };
+    expect(judgeAdd(before, no)).toBe("refused");
+    expect(judgeAdd({ ...before, not_added: true }, no)).toBe("unclear");
   });
 });

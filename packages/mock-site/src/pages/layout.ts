@@ -6,6 +6,9 @@ import { esc } from "../util.ts";
  * `data-rf-hidden="1"` (so the raw HTML parses the same way in unit tests).
  */
 
+/** Stands for the number of units in the cart; the server fills it in for each session. */
+export const CART_COUNT = "@@CART_COUNT@@";
+
 export const HIDDEN = 'class="aok-hidden" data-rf-hidden="1"';
 
 const CSS = `
@@ -30,6 +33,8 @@ const CLIENT_JS = `(function () {
       var fresh = d.getElementById("a-page");
       var page = document.getElementById("a-page");
       if (fresh && page) page.innerHTML = fresh.innerHTML;
+      var count = d.getElementById("nav-cart-count");
+      if (count) document.getElementById("nav-cart-count").textContent = count.textContent;
     });
   }
   function post(url, body) {
@@ -62,7 +67,17 @@ const CLIENT_JS = `(function () {
     if (submitter && /buy-?now/i.test(submitter.getAttribute("name") || "")) return;
     e.preventDefault();
     var body = new URLSearchParams(submitter ? new FormData(form, submitter) : new FormData(form));
-    post(form.getAttribute("action"), body).then(after);
+    var offer = /\\/ref=aod_[a-z]+_[a-z]+_(\\d+)$/.exec(form.getAttribute("action"));
+    post(form.getAttribute("action"), body).then(function (result) {
+      return after(result).then(function () {
+        // The offers panel says what became of the offer. With an upsell in front of it,
+        // it says nothing: a flow then has to look at the cart.
+        if (!offer || result.upsell_html) return;
+        var id = result.ok ? "aod-offer-added-to-cart-" : "aod-offer-not-added-to-cart-";
+        var notice = document.getElementById(id + offer[1]);
+        if (notice) notice.classList.remove("aod-visibility-hidden", "aok-hidden");
+      });
+    });
   });
   document.addEventListener("click", function (e) {
     var step = e.target.closest && e.target.closest("button[data-action^='a-stepper-']");
@@ -140,7 +155,7 @@ export function layout(o: LayoutOptions): string {
   }<style>${CSS}</style></head><body>
 <header id="navbar-main"><div id="navbar"><a href="/">Example storefront</a>
 <form id="nav-search-bar-form" method="get" action="/s"><select id="searchDropdownBox" name="url"><option value="search-alias=aps" selected>All Departments</option></select><input id="twotabsearchtextbox" name="k" value="${esc(o.query ?? "")}"></form>
-<a id="nav-orders" href="/your-orders/orders">Orders</a> <a id="nav-cart" href="/gp/cart/view.html">Cart</a> <a id="nav-lists" href="/hz/wishlist/ls">Lists</a>${o.navExtra ?? ""}</div></header>
+<a id="nav-orders" href="/your-orders/orders">Orders</a> <a id="nav-cart" href="/gp/cart/view.html"><span id="nav-cart-count" aria-hidden="true">${CART_COUNT}</span> Cart</a> <a id="nav-lists" href="/hz/wishlist/ls">Lists</a>${o.navExtra ?? ""}</div></header>
 <div id="a-page">${o.body}</div>
 <div id="navFooter" role="contentinfo">Example storefront footer</div>
 <div id="a-popover-root"></div><div id="mock-modal-root"></div>

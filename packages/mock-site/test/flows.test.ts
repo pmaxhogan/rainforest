@@ -68,6 +68,7 @@ function rig(pacerOptions: ConstructorParameters<typeof Pacer>[0] = {}) {
       return await c.html(pathAndQuery);
     },
     waitForPacing: (waitMs, why) => admission.wait(waitMs, why),
+    note: () => {},
     page: {
       url: () => current,
       waitForLoadState: async () => {},
@@ -288,19 +289,19 @@ describe("add_to_cart and the pacing budget", () => {
   }
 
   it("is refused with the real wait, and nothing is loaded", async () => {
-    const r = rig({ burst: { loads: 6 } });
+    const r = rig({ burst: { loads: 5 } });
     r.pacer.record("search");
     r.time.advance(8000);
     r.pacer.record("search");
     r.time.advance(8000);
     const offer_id = await offerId(r);
     r.time.advance(10_000);
-    // 4 of 6 loads used (at 0, 8, 16 and 16 s); now is 26 s. Four fit when the two oldest
+    // 4 of 5 loads used (at 0, 8, 16 and 16 s); now is 26 s. Three fit when the two oldest
     // have left the window: 8 s + 600 s - 26 s.
     const error = await refused(addToCart({ offer_id }, r.ctx));
     expect(error.payload.code).toBe("throttled");
     expect(error.payload.retry_after_s).toBe(582);
-    expect(error.payload.details).toEqual({ needed: 4, available: 2 });
+    expect(error.payload.details).toEqual({ needed: 3, available: 1 });
     expect(error.payload.message).not.toMatch(/expired/);
     expect(r.loads()).toEqual({ search: 2, product: 1, offers: 1 });
     expect(await r.hits("/gp/cart/view.html")).toBe(0);
@@ -317,7 +318,7 @@ describe("add_to_cart and the pacing budget", () => {
     }
     const error = await refused(addToCart({ offer_id }, r.ctx));
     expect(error.payload.code).toBe("throttled");
-    expect(error.payload.retry_after_s).toBe(585);
+    expect(error.payload.retry_after_s).toBe(580);
     expect(error.payload.message).toMatch(
       /the offer_id will have expired by then: call get_buying_options again before retrying$/,
     );
@@ -334,6 +335,6 @@ describe("add_to_cart and the pacing budget", () => {
       (e: unknown) => e,
     );
     expect(error instanceof RfError && error.payload.code === "invalid_arguments").toBe(false);
-    expect(r.loads().cart).toBe(1);
+    expect(r.loads()).toEqual({ product: 2, offers: 1 });
   });
 });

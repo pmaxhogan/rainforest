@@ -36,6 +36,9 @@ function rows(o: Offer): string {
 
 function cardInner(p: Product, o: Offer, index: number, now: Date, sticky: boolean): string {
   const maxQty = p.limit ?? 30;
+  // The sticky copy's notices have ids of their own, without an index.
+  const notice = sticky ? "aod-sticky-pinned-offer-" : "aod-offer-";
+  const suffix = sticky ? "" : `-${index}`;
   const action = JSON.stringify({
     refTag: `aod_dpdsk_${conditionCode(o)}`,
     asin: p.asin,
@@ -48,7 +51,7 @@ function cardInner(p: Product, o: Offer, index: number, now: Date, sticky: boole
   const date = deliveryDate(now, 2).replace(/, \d{4}$/, "");
   const delivery = `<div class="a-row aod-delivery-promise"><div class="a-column a-span12 aod-delivery-promise-column"><span class="a-size-base a-color-base"><div id="unified-delivery-message-${index}" class="a-section aod-unified-delivery"><div id="mir-layout-DELIVERY_BLOCK"><div id="mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE" class="a-spacing-base"><span data-csa-c-delivery-price="${o.shippingCents === 0 ? "FREE" : money(o.shippingCents)}" data-csa-c-delivery-time="${date}" data-csa-c-delivery-condition="" data-csa-c-delivery-cutoff="" data-csa-c-delivery-benefit-program-id="${o.prime ? "prime" : "paid_shipping"}">${o.shippingCents === 0 ? "FREE delivery" : `${money(o.shippingCents)} delivery`} <span class="a-text-bold">${date}</span></span></div></div></div></span></div></div>`;
   return `<div class="a-fixed-right-grid"><div class="a-fixed-right-grid-inner"><div class="a-fixed-right-grid-col a-col-left"><div id="aod-offer-heading" class="a-section a-spacing-none a-padding-none aod-clear-float"><span class="a-size-base a-text-bold">${esc(o.condition)}</span></div></div>
-<div class="a-fixed-right-grid-col aod-atc-inline-msg-column a-col-right"><div id="aod-offer-added-to-cart-${index}" class="a-box a-alert-inline aod-visibility-hidden"><div class="a-alert-content">Added</div></div><div id="aod-offer-not-added-to-cart-${index}" class="a-box a-alert-inline aok-hidden" role="alert"><div class="a-alert-content">Not added</div></div></div></div></div>
+<div class="a-fixed-right-grid-col aod-atc-inline-msg-column a-col-right"><div id="${notice}added-to-cart${suffix}" class="a-box a-alert-inline aod-visibility-hidden"><div class="a-alert-content">Added</div></div><div id="${notice}not-added-to-cart${suffix}" class="a-box a-alert-inline aok-hidden" role="alert"><div class="a-alert-content">Not added</div></div></div></div></div>
 <div id="aod-offer-price" class="a-section a-spacing-none aod-clear-float"><div class="a-fixed-left-grid"><div class="a-fixed-left-grid-inner"><div class="a-fixed-left-grid-col a-col-left"><span id="aod-price-${index}"><div class="a-section a-spacing-none apex-core-price-identifier" data-csa-c-buying-option-type="${conditionCode(o) === "new" ? "NEW" : conditionCode(o) === "ren" ? "RENEWED_TIER_2" : "USED"}" data-csa-c-price-to-pay="${(o.priceCents / 100).toFixed(2)}"><div class="a-section a-spacing-none aok-align-center aok-relative"><span class="aok-offscreen apex-pricetopay-accessibility-label">${money(o.priceCents)}</span>${priceHtml(o.priceCents, "aok-align-center apex-pricetopay-value")}</div></div></span></div>
 <div class="a-fixed-left-grid-col a-col-right"><div class="a-fixed-right-grid"><div class="a-fixed-right-grid-inner"><div class="a-fixed-right-grid-col aod-padding-right-10 a-col-left">${
     o.prime
