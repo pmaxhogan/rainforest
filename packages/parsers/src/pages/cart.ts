@@ -935,6 +935,11 @@ export const parseCart: Parser<CartPage> = (capture: Capture): ParseResult<CartP
   const saved: CartItem[] = [];
   const seenIds = new Set<string>();
   for (const el of found) {
+    // The page keeps a line it has just removed, marked, to show a "was removed" message.
+    if (attr(el, "data-removed") === "true") {
+      cons.take(el);
+      continue;
+    }
     const item = parseItem(el, ctx);
     if (item === undefined) continue;
     const key = `${item.list}:${item.item_id}`;

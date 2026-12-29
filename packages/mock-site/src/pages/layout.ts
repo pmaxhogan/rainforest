@@ -32,7 +32,21 @@ const CLIENT_JS = `(function () {
       var d = new DOMParser().parseFromString(t, "text/html");
       var fresh = d.getElementById("a-page");
       var page = document.getElementById("a-page");
-      if (fresh && page) page.innerHTML = fresh.innerHTML;
+      // The site keeps a line it has just removed in the page, marked and without its controls.
+      var gone = [];
+      if (fresh && page) {
+        page.querySelectorAll("#sc-active-cart .sc-list-item[data-itemid]").forEach(function (el) {
+          if (el.getAttribute("data-removed") === "true") return;
+          if (d.querySelector('#sc-active-cart .sc-list-item[data-itemid="' + el.getAttribute("data-itemid") + '"]')) return;
+          var left = el.cloneNode(true);
+          left.setAttribute("data-removed", "true");
+          left.querySelectorAll("form, input, button").forEach(function (c) { c.remove(); });
+          gone.push(left);
+        });
+        page.innerHTML = fresh.innerHTML;
+        var cart = document.getElementById("sc-active-cart");
+        if (cart) gone.forEach(function (el) { cart.appendChild(el); });
+      }
       var count = d.getElementById("nav-cart-count");
       if (count) document.getElementById("nav-cart-count").textContent = count.textContent;
     });

@@ -131,6 +131,16 @@ async function changingCart<T>(page: PageContext, work: () => Promise<T>): Promi
   }
 }
 
+/** The cart count in the page header. Null when it shows no plain number ("99+"). */
+async function headerCount(page: PageContext): Promise<number | null> {
+  const text = await page.page
+    .locator("#nav-cart-count")
+    .first()
+    .textContent({ timeout: 1000 })
+    .catch(() => null);
+  return /^\d{1,4}$/.test(text?.trim() ?? "") ? Number(text) : null;
+}
+
 /** How often the page is looked at before the cart is loaded again, and how far apart. */
 const LOOKS = 2;
 const LOOK_GAP_MS = 1500;
@@ -144,6 +154,7 @@ const LOOK_GAP_MS = 1500;
 async function cartAfter(
   page: PageContext,
   done: (after: CartPage) => boolean,
+  countWas?: number | null,
 ): Promise<{ after: CartPage; verified_by: "page" | "cart" }> {
   for (let look = 0; look < LOOKS; look++) {
     if (look > 0) await settle(LOOK_GAP_MS);
@@ -154,7 +165,12 @@ async function cartAfter(
     } catch {
       // A page in the middle of an update may not parse; look again, or load it.
     }
-    if (shown && done(shown)) {
+    // The line can be marked as gone before the site has confirmed it; the count in the
+    // page header moves with the answer. When the change moves the count, both must agree.
+    const confirmed =
+      countWas === undefined ||
+      (countWas !== null && ![null, countWas].includes(await headerCount(page)));
+    if (shown && done(shown) && confirmed) {
       page.note("the page shows the change; the cart was not loaded again");
       return { after: shown, verified_by: "page" };
     }
@@ -196,6 +212,7 @@ async function lineAction(
     list: "active" | "saved";
     control: string;
     what: string;
+    movesCount: boolean;
     verify: (before: CartPage, after: CartPage, item: CartItem) => boolean;
   },
 ): Promise<unknown> {
@@ -213,13 +230,19 @@ async function lineAction(
       const name = `submit.${spec.control}.${itemId}`;
       // The page repeats some controls inside hidden layouts; only the visible one counts.
       const locator = page.page.locator(`input[name="${name}"]:visible`);
+      // Only a change to the active cart moves the count.
+      const countWas = spec.movesCount ? await headerCount(page) : undefined;
       clearCaptureCache();
       await guardedClick(page, locator, {
         what: spec.what,
         name: new RegExp(`^submit\\.${spec.control}\\.${itemId}$`),
       });
       await settle(2500);
-      const { after, verified_by } = await cartAfter(page, (now) => spec.verify(before, now, item));
+      const { after, verified_by } = await cartAfter(
+        page,
+        (now) => spec.verify(before, now, item),
+        countWas,
+      );
       const result = {
         verified_by,
         before: cartState(before),
@@ -247,6 +270,7 @@ export const removeFromCart: Flow = (args, ctx) =>
   lineAction(ctx, args, {
     list: "active",
     control: "delete-active",
+    movesCount: true,
     what: "the cart line's Delete control",
     verify: (_b, after, item) =>
       gone(after.active_items, item) && !hasAsin(after.active_items, item),
@@ -256,6 +280,7 @@ export const saveForLater: Flow = (args, ctx) =>
   lineAction(ctx, args, {
     list: "active",
     control: "save-for-later",
+    movesCount: true,
     what: "the cart line's Save for later control",
     verify: (_b, after, item) =>
       !hasAsin(after.active_items, item) && hasAsin(after.saved_items, item),
@@ -265,6 +290,7 @@ export const moveToCart: Flow = (args, ctx) =>
   lineAction(ctx, args, {
     list: "saved",
     control: "move-to-cart",
+    movesCount: true,
     what: "the saved item's Move to cart control",
     verify: (_b, after, item) =>
       hasAsin(after.active_items, item) && !hasAsin(after.saved_items, item),
@@ -274,6 +300,7 @@ export const deleteSavedItem: Flow = (args, ctx) =>
   lineAction(ctx, args, {
     list: "saved",
     control: "delete-saved",
+    movesCount: false,
     what: "the saved item's Delete control",
     verify: (_b, after, item) => gone(after.saved_items, item) && !hasAsin(after.saved_items, item),
   });

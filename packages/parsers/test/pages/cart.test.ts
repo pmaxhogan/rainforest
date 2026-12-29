@@ -557,3 +557,15 @@ describe("parseCart: lossless accounting", () => {
     expect(expectLosslessCoverage(r, capture, 0.99)).toBe(1);
   });
 });
+
+describe("parseCart: a line that was just removed", () => {
+  it("is not in the cart, although the page still holds it, marked", () => {
+    const line = item({});
+    const marked = line.replace("data-itemid=", 'data-removed="true" data-itemid=');
+    expect(marked).not.toBe(line);
+    expect(parseCart(cap(activeCart(line))).data.active_items).toHaveLength(1);
+    const after = parseCart(cap(activeCart(marked))).data;
+    expect(after.active_items).toEqual([]);
+    expect(after.is_empty).toBe(true);
+  });
+});
